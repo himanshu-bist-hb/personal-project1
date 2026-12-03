@@ -321,7 +321,7 @@ def _handle_rule_239c(ws, dest_filename):
     ws.print_title_rows = "1:1"
     paginate_stacked_tables(
         ws, last_col=6,
-        break_before=lambda sub: sub.startswith("239.C.3") and "Other Than Collision" in sub)
+        break_before=lambda sub: sub.startswith("239.C.5") and "Other Than Collision" in sub)
     ws.print_area = f"A1:G{ws.max_row}"
 
 

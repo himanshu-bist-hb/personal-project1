@@ -762,39 +762,39 @@ class Auto:
         # Pip, ppi, specified and comp names are auto set
         column_name_map = {
             "TTT" : {"csl" : "Liability (222.C.2.a.)",
-                     "med" : "Medical Payments (222.C.4.a.(2)., 222.C.4.b.(1).)",
-                     "coll" : "Collision (222.C.3.c.)",
-                     "Specified Causes Of Loss" : "Specified Causes of Loss (222.C.3.c.)",
-                     "Comprehensive" : "Comprehensive (222.C.3.c.)"},
+                     "med" : "Medical Payments (222.C.3.a.(2)., 222.C.3.b.(1).)",
+                     "coll" : "Collision (222.C.5.c.)",
+                     "Specified Causes Of Loss" : "Specified Causes of Loss (222.C.5.c.)",
+                     "Comprehensive" : "Comprehensive (222.C.5.c.)"},
 
             "PPT": {"csl": "Liability (232.B.1.a.)",
-                    "med": "Medical Payments (232.B.1.a.)",
-                    "coll": "Collision (222.C.3.c.)",
+                    "med": "Medical Payments (232.B.2.a.)",
+                    "coll": "Collision (232.B.4.a.)",
                     "Comprehensive": "Comprehensive (232.B.4.a.)"},
 
             "School Buses": {"csl": "Liability (239.C.2.a.)",
-                             "med": "Medical Payments (239.C.4.a.)",
-                             "coll": "Collision (239.C.3.a.)",
-                             "Specified Causes Of Loss": "Specified Causes of Loss (239.C.3.a.)",
-                             "Comprehensive": "Comprehensive (239.C.3.a.)"},
+                             "med": "Medical Payments (239.C.3.a.)",
+                             "coll": "Collision (239.C.5.a.)",
+                             "Specified Causes Of Loss": "Specified Causes of Loss (239.C.5.a.)",
+                             "Comprehensive": "Comprehensive (239.C.5.a.)"},
 
             "Van Pools": {"csl": "Liability (239.C.2.a.)",
-                          "med": "Medical Payments (239.C.4.a.)",
-                          "coll": "Collision (239.C.3.a.)",
-                          "Specified Causes Of Loss": "Specified Causes of Loss (239.C.3.a.)",
-                          "Comprehensive": "Comprehensive (239.C.3.a.)"},
+                          "med": "Medical Payments (239.C.3.a.)",
+                          "coll": "Collision (239.C.5.a.)",
+                          "Specified Causes Of Loss": "Specified Causes of Loss (239.C.5.a.)",
+                          "Comprehensive": "Comprehensive (239.C.5.a.)"},
 
             "Other Buses": {"csl": "Liability (239.C.2.a.)",
-                            "med": "Medical Payments (239.C.4.a.)",
-                            "coll": "Collision (239.C.3.a.)",
-                            "Specified Causes Of Loss": "Specified Causes of Loss (239.C.3.a.)",
-                            "Comprehensive": "Comprehensive (239.C.3.a.)"},
+                            "med": "Medical Payments (239.C.3.a.)",
+                            "coll": "Collision (239.C.5.a.)",
+                            "Specified Causes Of Loss": "Specified Causes of Loss (239.C.5.a.)",
+                            "Comprehensive": "Comprehensive (239.C.5.a.)"},
 
             "Taxis" : {"csl": "Liability (239.C.2.a.)",
-                       "med": "Medical Payments (239.C.4.a.)",
-                       "coll": "Collision (239.C.3.a.)",
-                       "Specified Causes Of Loss": "Specified Causes of Loss (239.C.3.a.)",
-                       "Comprehensive": "Comprehensive (239.C.3.a.)"},
+                       "med": "Medical Payments (239.C.3.a.)",
+                       "coll": "Collision (239.C.5.a.)",
+                       "Specified Causes Of Loss": "Specified Causes of Loss (239.C.5.a.)",
+                       "Comprehensive": "Comprehensive (239.C.5.a.)"},
         }
 
         column_rename_dict = column_name_map[rate_type]
@@ -1639,7 +1639,7 @@ class Auto:
         return output_table
 
     def buildPublicAutoCollFleetSizeFactor(self, company):
-        # 239.C.3.d. Fleet Size Factors For Collision
+        # 239.C.5.d. Fleet Size Factors For Collision
         self_propelled_vehicles = self.self_propelled_vehicles
         sheet_name = 'PublicTransportationCollisionFleetSizeFactor_Ext'
         fleet_factor = pd.DataFrame(self.rateTables[company][sheet_name][1:], index=None, columns=self.rateTables[company][sheet_name][0])
@@ -1653,7 +1653,7 @@ class Auto:
         return output_table
 
     def buildPublicAutoOTCFleetSizeFactor(self, company):
-        # 239.C.3.d. Fleet Size Factors For Other Than Collision
+        # 239.C.5.d. Fleet Size Factors For Other Than Collision
         self_propelled_vehicles = self.self_propelled_vehicles
         sheet_name = 'PublicTransportationOtherThanCollisionFleetSizeFactor_Ext'
         fleet_factor = pd.DataFrame(self.rateTables[company][sheet_name][1:], index=None, columns=self.rateTables[company][sheet_name][0])
@@ -1668,7 +1668,7 @@ class Auto:
         return output_table
 
     def buildMechanicalLiftFactor(self,company):
-        # Rule 241.D.1.d, Rule 239.C.4.d Mechanical Lift Factor
+        # Rule 241.D.1.d, Rule 239.C. Mechanical Lift Factor
         sheet_names = ['MechanicalLiftFactorOtherThanZoneRated']
         orig_values = ['Y']
         replace_values = ['Factor']
@@ -6537,9 +6537,9 @@ class Auto:
 
         # --- PIP header names and formatting ------------------------------------
         PIP_RULE_LOOKUP = {
-            "222": "Personal Injury Protection (222.C.4.a.(2)., 222.C.4.b.(1).)",
-            "232": "Personal Injury Protection (232.B.1.a)",
-            "239": "Personal Injury Protection (239.C.2.a)"
+            "222": "Personal Injury Protection (222.C.4.)",
+            "232": "Personal Injury Protection (232.B.3.a.)",
+            "239": "Personal Injury Protection (239.C.4.a.)"
         }
         PIP_HEADER_NAME = PIP_RULE_LOOKUP.get(rule)
         pip_cell = "C2"
@@ -6604,7 +6604,7 @@ class Auto:
                 ws[addr].alignment = center_center_wrap
 
         if self.StateAbb == "OR" and rule == "232":
-            ws['C2'] = "Medical Payments \n(232.B.1.a.)"
+            ws['C2'] = "Medical Payments \n(232.B.2.a.)"
             ws["C3"] = "Subject to No Fault"
             ws["D3"] = "Not Subject to No Fault"
             ws.merge_cells('C2:D2')
@@ -9563,7 +9563,7 @@ class Auto:
                 self.title_company_name = ""  # Every Company, no point in putting in sheet name.
 
             subtitles = ['225.D Fleet Size Rating Factors - Zone Rated',
-                         '225.D.5.c. Commercial Lay-up Credit']
+                         '225.D.6.c. Commercial Lay-up Credit']
 
             tables = [self.buildFleetSizeRatingFactorsZone(comp_name),
                       self.buildLayupFactors(comp_name)]
@@ -9739,9 +9739,9 @@ class Auto:
                                "MechanicalLiftFactorOtherThanZoneRated"])
 
         subtitles = ["239.C.2.d. Fleet Size Factors For Liability And Medical Payments",
-                     "239.C.3.d. Fleet Size Factors For Collision",
-                     "239.C.3.d. Fleet Size Factors For Other Than Collision",
-                     "239.C.4.d Mechanical Lift Factor"]
+                     "239.C.5.d. Fleet Size Factors For Collision",
+                     "239.C.5.d. Fleet Size Factors For Other Than Collision",
+                     "239.C. Mechanical Lift Factor"]
 
         for CompanyTest in self.CompanyListDif:
             comp_name = self.extract_company_name(CompanyTest)

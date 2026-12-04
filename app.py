@@ -4,6 +4,7 @@ import copy
 import io
 import os
 import re
+from decimal import Decimal, ROUND_HALF_UP
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -3609,6 +3610,95 @@ def _cmp_copy_cell_style(src_cell, dst_cell):
             dst_cell.fill = copy.copy(src_cell.fill)
     except: pass
 
+def _cmp_to_number(text):
+    try: return float(text)
+    except (TypeError, ValueError): return None
+
+def _cmp_set_value(cell, src_cell, text):
+    """Write a value the way the original rate page holds it (a number stays a number,
+    so its number format applies: 1 with format 0.000 shows as 1.000).
+    `text` is the value read by pandas; used for .xls files and formula results."""
+    if src_cell is None:
+        cell.value = None if text == "" else text
+    elif src_cell.data_type == "f":
+        num = _cmp_to_number(text)
+        cell.value = num if num is not None else (text or None)
+    else:
+        cell.value = src_cell.value
+        if src_cell.data_type == "s" and cell.value is not None: cell.data_type = "s"
+
+_CMP_FMT_TOKEN = re.compile(r'''"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|.''', re.DOTALL)
+
+def _cmp_format_number(value, fmt: str) -> str:
+    """Render a number as Excel would for the number formats used in rate pages
+    (decimals, thousands separator, currency, percent, literal text)."""
+    general = str(int(value)) if value == int(value) else format(value, ".11g")
+    if not fmt or fmt.lower() in ("general", "@"): return general
+    sections = [[]]
+    for tok in _CMP_FMT_TOKEN.findall(fmt):
+        if tok == ";": sections.append([])
+        else: sections[-1].append(tok)
+    sign = "-" if value < 0 else ""
+    if value < 0 and len(sections) > 1: tokens, sign = sections[1], ""
+    elif value == 0 and len(sections) > 2: tokens = sections[2]
+    else: tokens = sections[0]
+    prefix = ""; pattern = ""; suffix = ""; percents = 0
+    for tok in tokens:
+        if tok in ("0", "#", "?", ",", ".") and not suffix and (pattern or tok != ","):
+            pattern += tok; continue
+        if tok[0] == '"':            lit = tok[1:-1]
+        elif tok[0] == "\\":         lit = tok[1]
+        elif tok[0] in "_*":         lit = ""
+        elif tok[0] == "[":          lit = tok[2:-1].split("-")[0] if tok.startswith("[$") else ""
+        elif tok in "dmyhsE/":       return general          # dates, scientific, fractions
+        else:
+            lit = tok
+            if tok == "%": percents += 1
+        if pattern: suffix += lit
+        else:       prefix += lit
+    if not any(ch in pattern for ch in "0#?"):
+        return (sign + prefix + pattern + suffix).strip()
+    int_part, _, dec_part = pattern.partition(".")
+    scale = len(int_part) - len(int_part.rstrip(","))
+    if not dec_part: int_part = int_part.rstrip(",")
+    else: scale += len(dec_part) - len(dec_part.rstrip(",")); dec_part = dec_part.rstrip(",")
+    num = abs(Decimal(repr(float(value)))) * (Decimal(100) ** percents) / (Decimal(1000) ** scale)
+    num = num.quantize(Decimal(1).scaleb(-len(dec_part)), rounding=ROUND_HALF_UP)
+    whole, _, frac = f"{num:f}".partition(".")
+    min_frac = len(dec_part.rstrip("#"))
+    frac = frac[:min_frac] + frac[min_frac:].rstrip("0")
+    min_whole = int_part.count("0")
+    whole = whole.lstrip("0").zfill(min_whole)
+    if "," in int_part and whole:
+        head = len(whole) % 3 or 3
+        whole = ",".join([whole[:head]] + [whole[k:k+3] for k in range(head, len(whole), 3)])
+    if num == 0: sign = ""
+    return (sign + prefix + whole + ("." + frac if frac else "") + suffix).strip()
+
+def _cmp_display_text(src_cell, text) -> str:
+    """The value as it appears on the original rate page (for inline old/new text)."""
+    if src_cell is None: return text
+    value = src_cell.value
+    if src_cell.data_type == "f":
+        value = _cmp_to_number(text)
+        if value is None: return text
+    if value is None: return ""
+    if isinstance(value, bool): return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        try: return _cmp_format_number(value, src_cell.number_format)
+        except Exception: return text
+    if isinstance(value, str): return value.strip()
+    return text
+
+def _cmp_column_widths(src_ws):
+    """Yield (column index, width). openpyxl stores adjacent equal-width columns as
+    one min..max entry, so expand it; otherwise numbers can show as ####."""
+    for col_ltr, cd in src_ws.column_dimensions.items():
+        if cd.width is None: continue
+        first = cd.min or openpyxl.utils.column_index_from_string(col_ltr)
+        last = max(first, min(cd.max or first, src_ws.max_column))
+        for idx in range(first, last + 1): yield idx, cd.width
+
 def _cmp_font_with_strike(src_font):
     if src_font is None: return _CMP_FONT_STRIKE
     try:
@@ -3623,8 +3713,8 @@ def _cmp_copy_row_col_dims(src_ws, dst_ws):
     try:
         for row_idx, rd in src_ws.row_dimensions.items():
             if rd.height is not None: dst_ws.row_dimensions[row_idx].height = rd.height
-        for col_ltr, cd in src_ws.column_dimensions.items():
-            if cd.width is not None: dst_ws.column_dimensions[col_ltr].width = cd.width
+        for col_idx, width in list(_cmp_column_widths(src_ws)):
+            dst_ws.column_dimensions[get_column_letter(col_idx)].width = width
     except: pass
 
 def _cmp_build_summary_sheet(wb, ordered, new_only, deleted_only, sheet_stats, old_fn, new_fn):
@@ -3729,18 +3819,14 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
         # LEFT side column widths from proposed
         if new_src_ws:
             try:
-                for col_ltr, cd in new_src_ws.column_dimensions.items():
-                    if cd.width is not None:
-                        ws.column_dimensions[col_ltr].width = cd.width
+                for col_idx, width in list(_cmp_column_widths(new_src_ws)):
+                    ws.column_dimensions[get_column_letter(col_idx)].width = width
             except Exception: pass
         # RIGHT side column widths from current (source col j → dest col old_start+j-1)
         if old_src_ws:
             try:
-                for col_ltr, cd in old_src_ws.column_dimensions.items():
-                    if cd.width is not None:
-                        col_idx = openpyxl.utils.column_index_from_string(col_ltr)
-                        dst_ltr = get_column_letter(old_start + col_idx - 1)
-                        ws.column_dimensions[dst_ltr].width = cd.width
+                for col_idx, width in list(_cmp_column_widths(old_src_ws)):
+                    ws.column_dimensions[get_column_letter(old_start + col_idx - 1)].width = width
             except Exception: pass
         # Separator always narrow
         ws.column_dimensions[get_column_letter(sep_col)].width = 3
@@ -3763,8 +3849,8 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
             nc_new = len(df.columns); sep_col = nc_new+1; old_start = sep_col+1
             for i, row_vals in enumerate(dataframe_to_rows(df, index=False, header=False), start=1):
                 for jj, val in enumerate(row_vals, start=1):
-                    c = ws.cell(i, jj, None if val=="" else val)
-                    _cmp_copy_cell_style(src_ws.cell(i, jj) if src_ws else None, c)
+                    c = ws.cell(i, jj); src_c = src_ws.cell(i, jj) if src_ws else None
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     c.fill = _CMP_FILL_SBS_NEW_SHT
                 ws.cell(i, sep_col).fill = _CMP_FILL_SBS_SEP
                 for j in range(old_start, old_start+nc_new): ws.cell(i, j)
@@ -3781,8 +3867,8 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                 for j in range(1, nc_old+1): ws.cell(i, j)
                 ws.cell(i, sep_col).fill = _CMP_FILL_SBS_SEP
                 for jj, val in enumerate(row_vals, start=old_start):
-                    c = ws.cell(i, jj, None if val=="" else val)
-                    _cmp_copy_cell_style(src_ws.cell(i, jj - old_start + 1) if src_ws else None, c)
+                    c = ws.cell(i, jj); src_c = src_ws.cell(i, jj - old_start + 1) if src_ws else None
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     c.fill = _CMP_FILL_SBS_DEL_SHT
             _apply_sbs_dims(ws, None, src_ws, nc_old, sep_col, nc_old)
             _finalise(ws, sep_col, old_src_wb, name)
@@ -3807,9 +3893,9 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                 for j in range(nc_new):
                     val  = _cmp_cell_str(new_a.iat[i,j]) if i < len(new_a) else ""
                     cs   = cell_status.get((i,j),"same")
-                    c    = ws.cell(excel_row, j+1, None if val=="" else val)
+                    c    = ws.cell(excel_row, j+1)
                     src_c = new_src_ws.cell(excel_row, j+1) if new_src_ws else None
-                    _cmp_copy_cell_style(src_c, c)
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     if rs=="added":     c.fill = _CMP_FILL_ADDED
                     elif rs=="deleted": c.value = None
                     elif cs=="changed": c.fill = _CMP_FILL_SBS_CHG_NEW
@@ -3818,9 +3904,9 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                 for j in range(nc_old):
                     val  = _cmp_cell_str(old_a.iat[i,j]) if i < len(old_a) else ""
                     cs   = cell_status.get((i,j),"same")
-                    c    = ws.cell(excel_row, old_start+j, None if val=="" else val)
+                    c    = ws.cell(excel_row, old_start+j)
                     src_c = old_src_ws.cell(excel_row, j+1) if old_src_ws else None
-                    _cmp_copy_cell_style(src_c, c)
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     if rs=="deleted":   c.fill = _CMP_FILL_DELETED
                     elif rs=="added":   c.value = None
                     elif cs=="changed": c.font = _cmp_font_with_strike(src_c.font if src_c else None)
@@ -3886,8 +3972,9 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             src_ws = _get_src_ws(new_src_wb, name)
             for i in range(len(df)):
                 for j in range(len(df.columns)):
-                    val = _cmp_cell_str(df.iat[i,j]); c = ws.cell(i+1,j+1, None if val=="" else val)
-                    _cmp_copy_cell_style(src_ws.cell(i+1,j+1) if src_ws else None, c); c.fill = _CMP_FILL_ADDED
+                    val = _cmp_cell_str(df.iat[i,j]); c = ws.cell(i+1,j+1)
+                    src_c = src_ws.cell(i+1,j+1) if src_ws else None
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c); c.fill = _CMP_FILL_ADDED
             _finalise_inline(ws, new_src_wb, name, src_ws)
         elif name in deleted_only:
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["deleted"]
@@ -3896,9 +3983,9 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             src_ws = _get_src_ws(old_src_wb, name)
             for i in range(len(df)):
                 for j in range(len(df.columns)):
-                    val = _cmp_cell_str(df.iat[i,j]); c = ws.cell(i+1,j+1, None if val=="" else val)
+                    val = _cmp_cell_str(df.iat[i,j]); c = ws.cell(i+1,j+1)
                     src_c = src_ws.cell(i+1,j+1) if src_ws else None
-                    _cmp_copy_cell_style(src_c, c); c.font = _cmp_font_with_strike(src_c.font if src_c else None)
+                    _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c); c.font = _cmp_font_with_strike(src_c.font if src_c else None)
             _finalise_inline(ws, old_src_wb, name, src_ws)
         else:
             old_df = old_sheets.get(name, pd.DataFrame()); new_df = new_sheets.get(name, pd.DataFrame())
@@ -3919,24 +4006,29 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
                     new_val = _cmp_cell_str(new_a.iat[i,j]) if i < len(new_a) else ""
                     c = ws.cell(i+1, j+1)
                     if rs=="deleted":
-                        c.value = None if old_val=="" else old_val
                         src_c = old_src_ws.cell(i+1,j+1) if old_src_ws else None
+                        _cmp_set_value(c, src_c, old_val)
                         _cmp_copy_cell_style(src_c, c); c.font = _cmp_font_with_strike(src_c.font if src_c else None)
                     elif rs=="added":
-                        c.value = None if new_val=="" else new_val
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
+                        _cmp_set_value(c, src_c, new_val)
                         _cmp_copy_cell_style(src_c, c); c.fill = _CMP_FILL_ADDED
                     elif cs=="changed":
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
                         _cmp_copy_cell_style(src_c, c)
+                        old_src_c = old_src_ws.cell(i+1,j+1) if old_src_ws else None
+                        old_txt = _cmp_display_text(old_src_c, old_val)
+                        new_txt = _cmp_display_text(src_c, new_val)
+                        # difference hidden by rounding: show the unrounded values
+                        if old_txt != new_txt: old_val, new_val = old_txt, new_txt
                         placeholder = new_val if new_val else old_val
                         c.value = placeholder if placeholder else None
                         if placeholder:
                             ref = f"{get_column_letter(j+1)}{i+1}"
                             rich_cells.setdefault(name, {})[ref] = (old_val, new_val)
                     else:
-                        c.value = None if new_val=="" else new_val
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
+                        _cmp_set_value(c, src_c, new_val)
                         _cmp_copy_cell_style(src_c, c)
             _finalise_inline(ws, new_src_wb, name, new_src_ws)
     buf = io.BytesIO(); wb.save(buf); raw_out = buf.getvalue()

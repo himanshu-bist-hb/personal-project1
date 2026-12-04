@@ -3577,7 +3577,8 @@ def _cmp_copy_print_settings(target_ws, src_wb, sheet_name):
         src_ps = src_ws.page_setup; tgt_ps = target_ws.page_setup
         for attr in ('orientation','paperSize','scale','firstPageNumber','pageOrder',
                      'usePrinterDefaults','blackAndWhite','draft','cellComments',
-                     'useFirstPageNumber','horizontalDpi','verticalDpi','copies','errors'):
+                     'useFirstPageNumber','horizontalDpi','verticalDpi','copies','errors',
+                     'fitToWidth','fitToHeight'):
             try:
                 val = getattr(src_ps, attr, None)
                 if val is not None: setattr(tgt_ps, attr, val)
@@ -3589,6 +3590,9 @@ def _cmp_copy_print_settings(target_ws, src_wb, sheet_name):
                 if val is not None: setattr(tgt_pm, attr, val)
             except: pass
         target_ws.HeaderFooter = copy.deepcopy(src_ws.HeaderFooter)
+        if src_ws.sheet_properties.pageSetUpPr is not None:
+            target_ws.sheet_properties.pageSetUpPr = copy.copy(src_ws.sheet_properties.pageSetUpPr)
+        if src_ws.print_title_rows: target_ws.print_title_rows = src_ws.print_title_rows
     except: pass
 
 def _cmp_copy_cell_style(src_cell, dst_cell):
@@ -3698,6 +3702,51 @@ def _cmp_column_widths(src_ws):
         first = cd.min or openpyxl.utils.column_index_from_string(col_ltr)
         last = max(first, min(cd.max or first, src_ws.max_column))
         for idx in range(first, last + 1): yield idx, cd.width
+
+def _cmp_copy_merges(src_ws, dst_ws, col_offset=0):
+    """Repeat the original page's merged cells. A range is left unmerged if merging
+    it would hide a value in the tracked page (rows can shift between versions)."""
+    if src_ws is None: return
+    for rng in list(src_ws.merged_cells.ranges):
+        min_col, min_row, max_col, max_row = rng.bounds
+        hidden = any(dst_ws.cell(r, c + col_offset).value is not None
+                     for r in range(min_row, max_row+1) for c in range(min_col, max_col+1)
+                     if (r, c) != (min_row, min_col))
+        if not hidden:
+            dst_ws.merge_cells(start_row=min_row, start_column=min_col+col_offset,
+                               end_row=max_row, end_column=max_col+col_offset)
+
+def _cmp_text_width(text, font) -> float:
+    """Approximate column width (Excel units) needed to show `text` on one line."""
+    units = sum(0.5 if ch in " .,:;'|!il()-" else 1.4 if ch in "%MWmw" else 1.0 for ch in text)
+    size = (font.size if font is not None and font.size else 11)
+    bold = 1.08 if font is not None and font.bold else 1.0
+    return units * (size / 10.0) * 1.07 * bold + 2
+
+def _cmp_fit_columns(ws, rich=None) -> bool:
+    """Widen (never narrow) columns so every number, and every "old  new" tracked
+    value, is fully visible. Returns True if any column was widened."""
+    rich = rich or {}
+    spanning = [r for r in ws.merged_cells.ranges if r.max_col > r.min_col]
+    needed: Dict[str, float] = {}
+    for row in ws.iter_rows():
+        for cell in row:
+            value = cell.value
+            if value is None or any(cell.coordinate in r for r in spanning): continue
+            if cell.coordinate in rich:
+                text = "  ".join(v for v in rich[cell.coordinate] if v)
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                text = _cmp_format_number(value, cell.number_format)
+            else:
+                continue  # ordinary text keeps the original page's layout
+            col = cell.column_letter
+            needed[col] = max(needed.get(col, 0), min(_cmp_text_width(text, cell.font), 60))
+    widened = False
+    for col, width in needed.items():
+        current = ws.column_dimensions[col].width if col in ws.column_dimensions else 8.43
+        if width > current:
+            ws.column_dimensions[col].width = round(width, 2); widened = True
+    return widened
 
 def _cmp_font_with_strike(src_font):
     if src_font is None: return _CMP_FONT_STRIKE
@@ -3831,8 +3880,11 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
         # Separator always narrow
         ws.column_dimensions[get_column_letter(sep_col)].width = 3
 
-    def _finalise(ws, sep_col, src_wb, src_name):
-        # No auto_width — dimensions are set by _apply_sbs_dims before this call
+    def _finalise(ws, sep_col, src_wb, src_name, left_src=None, right_src=None):
+        # Source dimensions are set by _apply_sbs_dims; only widen where a value would not fit
+        _cmp_copy_merges(left_src, ws)
+        _cmp_copy_merges(right_src, ws, sep_col)
+        _cmp_fit_columns(ws)
         ws.sheet_view.showGridLines = False; _cmp_copy_print_settings(ws, src_wb, src_name)
         ws.page_setup.orientation = 'landscape'
         ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
@@ -3855,7 +3907,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                 ws.cell(i, sep_col).fill = _CMP_FILL_SBS_SEP
                 for j in range(old_start, old_start+nc_new): ws.cell(i, j)
             _apply_sbs_dims(ws, src_ws, None, nc_new, sep_col, nc_new)
-            _finalise(ws, sep_col, new_src_wb, name)
+            _finalise(ws, sep_col, new_src_wb, name, left_src=src_ws)
         elif name in deleted_only:
             # Deleted sheet: blank on LEFT, current (red) on RIGHT
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["deleted"]
@@ -3871,7 +3923,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                     _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     c.fill = _CMP_FILL_SBS_DEL_SHT
             _apply_sbs_dims(ws, None, src_ws, nc_old, sep_col, nc_old)
-            _finalise(ws, sep_col, old_src_wb, name)
+            _finalise(ws, sep_col, old_src_wb, name, right_src=src_ws)
         else:
             old_df = old_sheets.get(name, pd.DataFrame()); new_df = new_sheets.get(name, pd.DataFrame())
             if name in sheet_data: old_a, new_a, cell_status, row_status = sheet_data[name]
@@ -3911,18 +3963,31 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                     elif rs=="added":   c.value = None
                     elif cs=="changed": c.font = _cmp_font_with_strike(src_c.font if src_c else None)
             _apply_sbs_dims(ws, new_src_ws, old_src_ws, nc_new, sep_col, nc_old)
-            _finalise(ws, sep_col, new_src_wb, name)
+            _finalise(ws, sep_col, new_src_wb, name, left_src=new_src_ws, right_src=old_src_ws)
     buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
 
 def _cmp_xml_esc(s: str) -> str:
     return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
 
-def _cmp_replace_cell_rich(xml_text, ref, old_val, new_val):
+def _cmp_run_props(font) -> str:
+    """Rich-text runs do not inherit the cell font once they carry their own
+    properties, so name, size, bold and italic are repeated on each run."""
+    if font is None: return ""
+    xml = ""
+    if font.name: xml += f'<rFont val="{_cmp_xml_esc(font.name).replace(chr(34), "&quot;")}"/>'
+    if font.bold: xml += "<b/>"
+    if font.italic: xml += "<i/>"
+    if font.size: xml += f'<sz val="{font.size:g}"/>'
+    return xml
+
+def _cmp_replace_cell_rich(xml_text, ref, old_val, new_val, font=None):
+    base = _cmp_run_props(font)
+    old_run = f'<r><rPr>{base}<strike/><color rgb="FFC00000"/></rPr><t>{_cmp_xml_esc(old_val)}</t></r>'
+    new_props = f"<rPr>{base}</rPr>" if base else ""
     if old_val and new_val:
-        is_xml = (f'<r><rPr><strike/><color rgb="FFC00000"/></rPr><t>{_cmp_xml_esc(old_val)}</t></r>'
-                  f'<r><t xml:space="preserve">  {_cmp_xml_esc(new_val)}</t></r>')
+        is_xml = old_run + f'<r>{new_props}<t xml:space="preserve">  {_cmp_xml_esc(new_val)}</t></r>'
     elif old_val:
-        is_xml = f'<r><rPr><strike/><color rgb="FFC00000"/></rPr><t>{_cmp_xml_esc(old_val)}</t></r>'
+        is_xml = old_run
     else:
         is_xml = f'<t>{_cmp_xml_esc(new_val or "")}</t>'
     pat = r'(<c r="' + re.escape(ref) + r'")((?:[^>]*))>(.*?)</c>'
@@ -3942,7 +4007,8 @@ def _cmp_patch_inline_rich_cells(wb_bytes, wb_obj, rich_map):
                     if sheet_zip_path.get(sheet_name) == item.filename and cells:
                         xml_text = data.decode("utf-8")
                         for ref, (ov, nv) in cells.items():
-                            xml_text = _cmp_replace_cell_rich(xml_text, ref, ov, nv)
+                            font = wb_obj[sheet_name][ref].font
+                            xml_text = _cmp_replace_cell_rich(xml_text, ref, ov, nv, font)
                         data = xml_text.encode("utf-8"); break
                 zout.writestr(item, data)
     return out_buf.getvalue()
@@ -3962,6 +4028,13 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
         if src_ws is not None: _cmp_copy_row_col_dims(src_ws, ws)
         else: _cmp_auto_width(ws)
         ws.sheet_view.showGridLines = False; _cmp_copy_print_settings(ws, src_wb, src_name)
+        _cmp_copy_merges(src_ws, ws)
+        widened = _cmp_fit_columns(ws, rich_cells.get(ws.title))
+        pr = ws.sheet_properties.pageSetUpPr
+        if widened and not (pr is not None and pr.fitToPage):
+            # keep the wider columns on one printed page width
+            ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+            ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 
     for name in all_names:
         ws = wb.create_sheet(title=name[:31])
@@ -4023,9 +4096,12 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
                         if old_txt != new_txt: old_val, new_val = old_txt, new_txt
                         placeholder = new_val if new_val else old_val
                         c.value = placeholder if placeholder else None
+                        # "old  new" is text; keep it where the number sat on the original page
+                        if c.alignment.horizontal in (None, "general") and _cmp_to_number(new_val or old_val) is not None:
+                            al = copy.copy(c.alignment); al.horizontal = "right"; c.alignment = al
                         if placeholder:
                             ref = f"{get_column_letter(j+1)}{i+1}"
-                            rich_cells.setdefault(name, {})[ref] = (old_val, new_val)
+                            rich_cells.setdefault(ws.title, {})[ref] = (old_val, new_val)
                     else:
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
                         _cmp_set_value(c, src_c, new_val)

@@ -3473,6 +3473,19 @@ def _cmp_match_pairs(current_files, proposed_files):
     unmatched_proposed = [prop_map[k] for k in prop_map if k not in cur_map]
     return matched, unmatched_current, unmatched_proposed
 
+def _cmp_sheet_order(old_names, new_names) -> List[str]:
+    """Sheet order for tracked pages: Index first, then the Proposed Pages order.
+    A deleted sheet (only in Current Pages) is placed right after the sheet that
+    preceded it in Current Pages."""
+    ordered = list(new_names)
+    prev = None
+    for name in old_names:
+        if name not in ordered:
+            ordered.insert(ordered.index(prev) + 1 if prev is not None else 0, name)
+        prev = name
+    ordered.sort(key=lambda n: n.strip().lower() != "index")  # stable: only moves Index
+    return ordered
+
 _MAX_DISP = 1000
 
 def _cmp_render_diff_table(old_a, new_a, cell_status, row_status, max_rows=_MAX_DISP) -> str:
@@ -3691,7 +3704,7 @@ def _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered, new_only, dele
 def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw) -> bytes:
     old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
     wb = openpyxl.Workbook(); wb.remove(wb.active)
-    all_names = sorted(set(list(old_sheets.keys()) + list(new_sheets.keys())))
+    all_names = _cmp_sheet_order(old_sheets, new_sheets)
 
     def _get_src_ws(wb_obj, sn):
         if wb_obj is None: return None
@@ -3851,7 +3864,7 @@ def _cmp_patch_inline_rich_cells(wb_bytes, wb_obj, rich_map):
 def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw) -> bytes:
     old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
     wb = openpyxl.Workbook(); wb.remove(wb.active)
-    all_names = sorted(set(list(old_sheets.keys()) + list(new_sheets.keys())))
+    all_names = _cmp_sheet_order(old_sheets, new_sheets)
     rich_cells: Dict[str, Dict[str,tuple]] = {}
 
     def _get_src_ws(wb_obj, sn):
@@ -3940,7 +3953,6 @@ def _cmp_process_file_pair(old_f, new_f, fmt):
         old_names_s: Set[str] = set(old_sheets); new_names_s: Set[str] = set(new_sheets)
         new_only_s = new_names_s - old_names_s; deleted_only_s = old_names_s - new_names_s
         common_s = old_names_s & new_names_s
-        ordered_s = list(old_sheets.keys()) + [s for s in new_sheets.keys() if s not in old_sheets]
         sheet_stats_s: Dict[str,dict] = {}; sheet_data_s: Dict[str,tuple] = {}
         for sname in common_s:
             oa, na, cs, rs, stats = _cmp_compare_dataframes(old_sheets[sname], new_sheets[sname])
@@ -3993,7 +4005,7 @@ if active_tool == "comparator":
         with fmt_col:
             st.markdown('<p class="f-label">&#128202; &nbsp;Tracked Pages Format</p>', unsafe_allow_html=True)
             st.radio("cmp_export_fmt",
-                     options=["Side-by-Side","Inline Diff"], horizontal=True,
+                     options=["Side-by-Side","Inline Diff"], index=1, horizontal=True,
                      label_visibility="collapsed", key="cmp_ind_fmt",
                      help="Side-by-Side: OLD on left, NEW on right.\nInline Diff: single table — changed cells show ~~old~~ new.")
         with btn_col:
@@ -4032,8 +4044,9 @@ if active_tool == "comparator":
                 st.session_state.cmp_tracked_fmt      = None
 
             if _ind_gen:
-                _fmt = st.session_state.get("cmp_ind_fmt","Side-by-Side")
+                _fmt = st.session_state.get("cmp_ind_fmt","Inline Diff")
                 ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
+                tracked_fname = f"{os.path.splitext(new_file.name)[0]} - Tracked Pages.xlsx"
                 with st.spinner("Reading workbooks…"):
                     old_raw    = _cmp_file_bytes(old_file)
                     new_raw    = _cmp_file_bytes(new_file)
@@ -4044,7 +4057,7 @@ if active_tool == "comparator":
                     new_only_g     = new_names_g - old_names_g
                     deleted_only_g = old_names_g - new_names_g
                     common_g       = old_names_g & new_names_g
-                    ordered_g: List[str] = list(old_sheets.keys()) + [s for s in new_sheets.keys() if s not in old_sheets]
+                    ordered_g: List[str] = _cmp_sheet_order(old_sheets, new_sheets)
                     with st.spinner("Computing differences…"):
                         sheet_stats_g: Dict[str,dict] = {}; sheet_data_g: Dict[str,tuple] = {}
                         for sname in common_g:
@@ -4053,11 +4066,9 @@ if active_tool == "comparator":
                     if _fmt == "Side-by-Side":
                         with st.spinner("Generating Tracked Pages (Side-by-Side)…"):
                             tracked_bytes = _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw)
-                            tracked_fname = f"tracked_pages_sidebyside_{ts}.xlsx"
                     else:
                         with st.spinner("Generating Tracked Pages (Inline Diff)…"):
                             tracked_bytes = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw)
-                            tracked_fname = f"tracked_pages_inline_{ts}.xlsx"
                     with st.spinner("Building highlighted summary report…"):
                         report_bytes = _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered_g, new_only_g, deleted_only_g, sheet_stats_g, old_file.name, new_file.name)
                         report_fname = f"excel_diff_{ts}.xlsx"
@@ -4169,7 +4180,7 @@ if active_tool == "comparator":
                 exp_c1, exp_c2 = st.columns(2)
                 with exp_c1:
                     if st.session_state.cmp_tracked_bytes:
-                        _tfmt = st.session_state.cmp_tracked_fmt or "Side-by-Side"
+                        _tfmt = st.session_state.cmp_tracked_fmt or "Inline Diff"
                         st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
                         st.download_button(
                             label="📋 Download Tracked Pages" + (" — Side-by-Side" if _tfmt=="Side-by-Side" else " — Inline Diff"),
@@ -4246,7 +4257,7 @@ if active_tool == "comparator":
         st.markdown('<p class="f-label">&#128202; &nbsp;Tracked Pages Format</p>', unsafe_allow_html=True)
         mfmt_col, mbtn_col = st.columns([2,1])
         with mfmt_col:
-            st.radio("cmp_mass_fmt_sel", options=["Side-by-Side","Inline Diff"], horizontal=True,
+            st.radio("cmp_mass_fmt_sel", options=["Side-by-Side","Inline Diff"], index=1, horizontal=True,
                      label_visibility="collapsed", key="cmp_mass_fmt_radio")
         with mbtn_col:
             _mass_gen = st.button("⚙️  Generate All Tracked Pages", type="primary",
@@ -4296,7 +4307,7 @@ if active_tool == "comparator":
                 st.warning("No matching file pairs found. Check that filenames match (aside from the date portion).")
             else:
                 if _mass_gen:
-                    _mfmt = st.session_state.get("cmp_mass_fmt_radio","Side-by-Side")
+                    _mfmt = st.session_state.get("cmp_mass_fmt_radio","Inline Diff")
                     ts    = datetime.now().strftime("%Y%m%d_%H%M%S")
                     _disk_dir: Optional[str] = None
                     if _raw_mass_path:
@@ -4387,7 +4398,7 @@ if active_tool == "comparator":
                     else:
                         st.info("No save location was set — files available as ZIP download only.", icon="ℹ️")
 
-                    _mfmt_label = st.session_state.get("cmp_mass_fmt","Side-by-Side")
+                    _mfmt_label = st.session_state.get("cmp_mass_fmt","Inline Diff")
                     st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
                     st.download_button(
                         label=f"📦 Download All Tracked Pages (ZIP) — {_mfmt_label}",

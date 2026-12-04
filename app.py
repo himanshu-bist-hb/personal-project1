@@ -1,6 +1,7 @@
 # ba_rate_pages_app.py  —  streamlit run app.py
 
 import copy
+import hashlib
 import io
 import os
 import re
@@ -3389,6 +3390,13 @@ elif active_tool != "comparator":
 
 # ─── TRACKED PAGES COMPARATOR — helper functions ──────────────────────────────
 
+# Shown under the Generate buttons, so it is easy to see which version is running.
+_CMP_ENGINE_VERSION = "v4 (04-Dec-2026)"
+try:    # changes whenever app.py changes: results made by older code are not offered again
+    _CMP_ENGINE_ID = hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:7]
+except Exception:
+    _CMP_ENGINE_ID = "dev"
+
 def _cmp_file_bytes(uploaded_file) -> bytes:
     if hasattr(uploaded_file, "seek"):
         uploaded_file.seek(0)
@@ -3555,8 +3563,13 @@ def _cmp_auto_width(ws):
     for col_cells in ws.columns:
         max_len = 0; col_letter = get_column_letter(col_cells[0].column)
         for cell in col_cells:
-            try: max_len = max(max_len, len(str(cell.value)) if cell.value else 0)
-            except: pass
+            value = cell.value
+            if value is None or value == "": continue
+            text = str(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try: text = _cmp_format_number(value, cell.number_format)
+                except Exception: pass
+            max_len = max(max_len, len(text))
         ws.column_dimensions[col_letter].width = min(max_len + 4, 60)
 
 def _cmp_apply_border(ws, max_row, max_col):
@@ -3564,11 +3577,26 @@ def _cmp_apply_border(ws, max_row, max_col):
         for c in range(1, max_col+1):
             ws.cell(r,c).border = _CMP_THIN_BDR
 
+_CMP_SRC_WB_CACHE: Dict[str, object] = {}
+
 def _cmp_load_src_wb(raw, filename):
-    try:
-        if filename.lower().endswith(".xls"): return None
-        return openpyxl.load_workbook(io.BytesIO(raw))
-    except: return None
+    """The rate page opened with openpyxl, to copy values, number formats and styles.
+    Kept for this run, so the tracked pages and the summary report read it once."""
+    if not raw: return None
+    key = hashlib.sha1(raw).hexdigest()
+    if key not in _CMP_SRC_WB_CACHE:
+        if len(_CMP_SRC_WB_CACHE) >= 2: _CMP_SRC_WB_CACHE.clear()
+        wb = None
+        if filename.lower().endswith(".xls"):
+            st.warning(f"**{filename}** is an old .xls file, so its number formats (decimal places) "
+                       "cannot be read. Save it as .xlsx for exact formatting.", icon="⚠️")
+        else:
+            try: wb = openpyxl.load_workbook(io.BytesIO(raw))
+            except Exception as exc:
+                st.warning(f"Could not read the formatting of **{filename}** ({exc}). "
+                           "Values are copied without their number formats.", icon="⚠️")
+        _CMP_SRC_WB_CACHE[key] = wb
+    return _CMP_SRC_WB_CACHE[key]
 
 def _cmp_copy_print_settings(target_ws, src_wb, sheet_name):
     if src_wb is None or sheet_name not in src_wb.sheetnames: return
@@ -3614,9 +3642,18 @@ def _cmp_copy_cell_style(src_cell, dst_cell):
             dst_cell.fill = copy.copy(src_cell.fill)
     except: pass
 
+_CMP_NUM_TEXT = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
 def _cmp_to_number(text):
-    try: return float(text)
-    except (TypeError, ValueError): return None
+    """The number in pandas' text for a cell, or None ("007", "N/A" and "nan" stay text)."""
+    if not isinstance(text, str) or not _CMP_NUM_TEXT.fullmatch(text.strip()): return None
+    return float(text)
+
+def _cmp_is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+def _cmp_fmt_of(cell):
+    return cell.number_format if cell is not None else None
 
 def _cmp_set_value(cell, src_cell, text):
     """Write a value the way the original rate page holds it (a number stays a number,
@@ -3633,9 +3670,10 @@ def _cmp_set_value(cell, src_cell, text):
 
 _CMP_FMT_TOKEN = re.compile(r'''"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|.''', re.DOTALL)
 
-def _cmp_format_number(value, fmt: str) -> str:
-    """Render a number as Excel would for the number formats used in rate pages
-    (decimals, thousands separator, currency, percent, literal text)."""
+def _cmp_format_number(value, fmt: str, lossless: bool = False) -> str:
+    """Render a number as Excel shows it with number format `fmt` (decimals, thousands
+    separator, currency, percent, literal text). With lossless=True the format's
+    decimal places are a minimum: more are shown rather than rounding the value."""
     general = str(int(value)) if value == int(value) else format(value, ".11g")
     if not fmt or fmt.lower() in ("general", "@"): return general
     sections = [[]]
@@ -3666,7 +3704,12 @@ def _cmp_format_number(value, fmt: str) -> str:
     scale = len(int_part) - len(int_part.rstrip(","))
     if not dec_part: int_part = int_part.rstrip(",")
     else: scale += len(dec_part) - len(dec_part.rstrip(",")); dec_part = dec_part.rstrip(",")
-    num = abs(Decimal(repr(float(value)))) * (Decimal(100) ** percents) / (Decimal(1000) ** scale)
+    # Excel keeps 15 significant digits, so float noise (1.1620000000000001) is not a digit
+    num = abs(Decimal(format(float(value), ".15g"))) * (Decimal(100) ** percents) / (Decimal(1000) ** scale)
+    if lossless:
+        exp = num.normalize().as_tuple().exponent
+        if isinstance(exp, int) and min(10, -exp) > len(dec_part):
+            dec_part += "0" * (min(10, -exp) - len(dec_part))
     num = num.quantize(Decimal(1).scaleb(-len(dec_part)), rounding=ROUND_HALF_UP)
     whole, _, frac = f"{num:f}".partition(".")
     min_frac = len(dec_part.rstrip("#"))
@@ -3679,20 +3722,45 @@ def _cmp_format_number(value, fmt: str) -> str:
     if num == 0: sign = ""
     return (sign + prefix + whole + ("." + frac if frac else "") + suffix).strip()
 
-def _cmp_display_text(src_cell, text) -> str:
-    """The value as it appears on the original rate page (for inline old/new text)."""
-    if src_cell is None: return text
-    value = src_cell.value
-    if src_cell.data_type == "f":
+def _cmp_display_text(src_cell, text, fallback_fmt=None) -> str:
+    """The value exactly as the rate page shows it (1 with format 0.0000 -> "1.0000").
+    `fallback_fmt` is the Proposed Pages' number format: a number whose own cell has
+    no number format gets at least the proposed decimal places, never fewer digits."""
+    fmt = None
+    if src_cell is None:
         value = _cmp_to_number(text)
         if value is None: return text
+    else:
+        value = src_cell.value; fmt = src_cell.number_format
+        if src_cell.data_type == "f":
+            value = _cmp_to_number(text)
+            if value is None: return text
     if value is None: return ""
     if isinstance(value, bool): return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
-        try: return _cmp_format_number(value, src_cell.number_format)
+    if _cmp_is_number(value):
+        lossless = False
+        if (not fmt or fmt == "General") and fallback_fmt and fallback_fmt != "General":
+            fmt, lossless = fallback_fmt, True
+        try: return _cmp_format_number(value, fmt, lossless)
         except Exception: return text
     if isinstance(value, str): return value.strip()
     return text
+
+def _cmp_adopt_fmt(cell, new_src_cell):
+    """A Current Pages number left in General gets the Proposed Pages' number format
+    (0.95 -> 0.9500), unless that format would round it."""
+    fmt = _cmp_fmt_of(new_src_cell)
+    if not _cmp_is_number(cell.value) or cell.number_format not in (None, "General") or not fmt or fmt == "General": return
+    try:
+        if _cmp_format_number(cell.value, fmt) == _cmp_format_number(cell.value, fmt, True): cell.number_format = fmt
+    except Exception: pass
+
+def _cmp_shown_changed(old_src_ws, new_src_ws, row, col, old_val, new_val) -> bool:
+    """False when both pages show the same text for a changed value (the difference
+    is beyond the decimal places the pages display), so nothing is marked."""
+    o = old_src_ws.cell(row, col) if old_src_ws else None
+    n = new_src_ws.cell(row, col) if new_src_ws else None
+    return _cmp_display_text(o, old_val, _cmp_fmt_of(n)) != _cmp_display_text(n, new_val)
 
 def _cmp_column_widths(src_ws):
     """Yield (column index, width). openpyxl stores adjacent equal-width columns as
@@ -3735,8 +3803,9 @@ def _cmp_fit_columns(ws, rich=None) -> bool:
             if value is None or any(cell.coordinate in r for r in spanning): continue
             if cell.coordinate in rich:
                 text = "  ".join(v for v in rich[cell.coordinate] if v)
-            elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                text = _cmp_format_number(value, cell.number_format)
+            elif _cmp_is_number(value):
+                try: text = _cmp_format_number(value, cell.number_format)
+                except Exception: text = str(value)
             else:
                 continue  # ordinary text keeps the original page's layout
             col = cell.column_letter
@@ -3802,43 +3871,59 @@ def _cmp_build_summary_sheet(wb, ordered, new_only, deleted_only, sheet_stats, o
             if rf: cell.fill = rf
     _cmp_apply_border(ws, hr + len(ordered), len(headers)); _cmp_auto_width(ws)
 
-def _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered, new_only, deleted_only, sheet_stats, old_fn, new_fn) -> bytes:
+def _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered, new_only, deleted_only, sheet_stats, old_fn, new_fn, old_raw=None, new_raw=None) -> bytes:
+    old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
     wb = openpyxl.Workbook(); wb.remove(wb.active)
+
+    def _src(wb_obj, sn):
+        try: return wb_obj[sn] if wb_obj is not None and sn in wb_obj.sheetnames else None
+        except Exception: return None
+
+    def _put(ws, r, col, text, src_ws):
+        # the value as the rate page holds it, with its number format (decimal places)
+        src_c = src_ws.cell(r, col) if src_ws is not None else None
+        c = ws.cell(r, col); _cmp_set_value(c, src_c, text)
+        if src_c is not None and src_c.number_format and src_c.number_format != "General":
+            c.number_format = src_c.number_format
+        return c
+
     for name in ordered:
         ws = wb.create_sheet(title=name[:31])
         if name in new_only:
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["new"]
-            df = new_sheets.get(name, pd.DataFrame())
+            df = new_sheets.get(name, pd.DataFrame()); src_ws = _src(new_src_wb, name)
             if not df.empty:
                 for i, row in enumerate(dataframe_to_rows(df, index=False, header=False), 1):
                     for j, val in enumerate(row, 1):
-                        c = ws.cell(i,j, None if val=="" else val); c.fill = _CMP_FILL_ADDED; c.font = _CMP_FONT_NORM
+                        c = _put(ws, i, j, val, src_ws); c.fill = _CMP_FILL_ADDED; c.font = _CMP_FONT_NORM
                 _cmp_apply_border(ws,len(df),len(df.columns)); _cmp_auto_width(ws)
         elif name in deleted_only:
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["deleted"]
-            df = old_sheets.get(name, pd.DataFrame())
+            df = old_sheets.get(name, pd.DataFrame()); src_ws = _src(old_src_wb, name)
             if not df.empty:
                 for i, row in enumerate(dataframe_to_rows(df, index=False, header=False), 1):
                     for j, val in enumerate(row, 1):
-                        c = ws.cell(i,j, None if val=="" else val); c.fill = _CMP_FILL_DELETED; c.font = _CMP_FONT_NORM
+                        c = _put(ws, i, j, val, src_ws); c.fill = _CMP_FILL_DELETED; c.font = _CMP_FONT_NORM
                 _cmp_apply_border(ws,len(df),len(df.columns)); _cmp_auto_width(ws)
         else:
             old_df = old_sheets.get(name, pd.DataFrame()); new_df = new_sheets.get(name, pd.DataFrame())
             old_a, new_a, cell_status, row_status, stats = _cmp_compare_dataframes(old_df, new_df)
             has_chg = stats["changed_cells"]+stats["added_rows"]+stats["deleted_rows"] > 0
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["modified"] if has_chg else _CMP_TAB_COLOR["unchanged"]
+            old_src_ws = _src(old_src_wb, name); new_src_ws = _src(new_src_wb, name)
             nr, nc = len(new_a), len(new_a.columns)
             for i in range(nr):
                 rs = row_status.get(i,"same")
                 for j in range(nc):
                     cs = cell_status.get((i,j),"same")
-                    if rs=="deleted": raw=old_a.iat[i,j]; fill=_CMP_FILL_DELETED
-                    else: raw=new_a.iat[i,j]; fill=(_CMP_FILL_ADDED if rs=="added" else (_CMP_FILL_CHG if cs=="changed" else None))
-                    cell = ws.cell(i+1,j+1, None if raw=="" else raw); cell.font = _CMP_FONT_NORM
+                    if rs=="deleted": raw=old_a.iat[i,j]; fill=_CMP_FILL_DELETED; src_ws=old_src_ws
+                    else: raw=new_a.iat[i,j]; fill=(_CMP_FILL_ADDED if rs=="added" else (_CMP_FILL_CHG if cs=="changed" else None)); src_ws=new_src_ws
+                    cell = _put(ws, i+1, j+1, raw, src_ws); cell.font = _CMP_FONT_NORM
                     if fill: cell.fill = fill
             if nr and nc: _cmp_apply_border(ws,nr,nc); _cmp_auto_width(ws)
     _cmp_build_summary_sheet(wb, ordered, new_only, deleted_only, sheet_stats, old_fn, new_fn)
-    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+    buf = io.BytesIO(); wb.save(buf)
+    return _cmp_finalize_xml(buf.getvalue(), wb)
 
 def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw) -> bytes:
     old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
@@ -3950,7 +4035,8 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                     _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
                     if rs=="added":     c.fill = _CMP_FILL_ADDED
                     elif rs=="deleted": c.value = None
-                    elif cs=="changed": c.fill = _CMP_FILL_SBS_CHG_NEW
+                    elif cs=="changed" and _cmp_shown_changed(old_src_ws, new_src_ws, excel_row, j+1, _cmp_cell_str(old_a.iat[i,j]), val):
+                        c.fill = _CMP_FILL_SBS_CHG_NEW
                 ws.cell(excel_row, sep_col).fill = _CMP_FILL_SBS_SEP
                 # RIGHT: OLD (current) — copy current formatting, overlay change highlights
                 for j in range(nc_old):
@@ -3959,57 +4045,100 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
                     c    = ws.cell(excel_row, old_start+j)
                     src_c = old_src_ws.cell(excel_row, j+1) if old_src_ws else None
                     _cmp_set_value(c, src_c, val); _cmp_copy_cell_style(src_c, c)
+                    if new_src_ws: _cmp_adopt_fmt(c, new_src_ws.cell(excel_row, j+1))
                     if rs=="deleted":   c.fill = _CMP_FILL_DELETED
                     elif rs=="added":   c.value = None
-                    elif cs=="changed": c.font = _cmp_font_with_strike(src_c.font if src_c else None)
+                    elif cs=="changed" and _cmp_shown_changed(old_src_ws, new_src_ws, excel_row, j+1, val, _cmp_cell_str(new_a.iat[i,j])):
+                        c.font = _cmp_font_with_strike(src_c.font if src_c else None)
             _apply_sbs_dims(ws, new_src_ws, old_src_ws, nc_new, sep_col, nc_old)
             _finalise(ws, sep_col, new_src_wb, name, left_src=new_src_ws, right_src=old_src_ws)
-    buf = io.BytesIO(); wb.save(buf); return buf.getvalue()
+    wb.properties.description = f"Tracked Pages engine {_CMP_ENGINE_VERSION}, build {_CMP_ENGINE_ID}"
+    buf = io.BytesIO(); wb.save(buf)
+    return _cmp_finalize_xml(buf.getvalue(), wb)
 
 def _cmp_xml_esc(s: str) -> str:
-    return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+    return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace('"',"&quot;")
 
 def _cmp_run_props(font) -> str:
     """Rich-text runs do not inherit the cell font once they carry their own
     properties, so name, size, bold and italic are repeated on each run."""
     if font is None: return ""
     xml = ""
-    if font.name: xml += f'<rFont val="{_cmp_xml_esc(font.name).replace(chr(34), "&quot;")}"/>'
-    if font.bold: xml += "<b/>"
-    if font.italic: xml += "<i/>"
-    if font.size: xml += f'<sz val="{font.size:g}"/>'
+    try:
+        if font.name: xml += f'<rFont val="{_cmp_xml_esc(font.name)}"/>'
+        if font.bold: xml += "<b/>"
+        if font.italic: xml += "<i/>"
+        if font.size: xml += f'<sz val="{float(font.size):g}"/>'
+    except Exception: pass
     return xml
 
-def _cmp_replace_cell_rich(xml_text, ref, old_val, new_val, font=None):
-    base = _cmp_run_props(font)
-    old_run = f'<r><rPr>{base}<strike/><color rgb="FFC00000"/></rPr><t>{_cmp_xml_esc(old_val)}</t></r>'
-    new_props = f"<rPr>{base}</rPr>" if base else ""
-    if old_val and new_val:
-        is_xml = old_run + f'<r>{new_props}<t xml:space="preserve">  {_cmp_xml_esc(new_val)}</t></r>'
-    elif old_val:
-        is_xml = old_run
-    else:
-        is_xml = f'<t>{_cmp_xml_esc(new_val or "")}</t>'
-    pat = r'(<c r="' + re.escape(ref) + r'")((?:[^>]*))>(.*?)</c>'
-    def _sub(m):
-        attrs = re.sub(r'\s+t="[^"]*"','',m.group(2))
-        return f'{m.group(1)}{attrs} t="inlineStr"><is>{is_xml}</is></c>'
-    return re.sub(pat, _sub, xml_text, flags=re.DOTALL)
+def _cmp_run_color(font) -> str:
+    """The cell's font colour for the new-value run (the old value is always red)."""
+    try:
+        col = font.color if font is not None else None
+        if col is None: return ""
+        if col.type == "rgb" and isinstance(col.rgb, str): return f'<color rgb="{col.rgb}"/>'
+        if col.type == "theme":
+            tint = f' tint="{col.tint}"' if col.tint else ""
+            return f'<color theme="{col.theme}"{tint}/>'
+        if col.type == "indexed": return f'<color indexed="{col.indexed}"/>'
+    except Exception: pass
+    return ""
 
-def _cmp_patch_inline_rich_cells(wb_bytes, wb_obj, rich_map):
-    sheet_zip_path = {ws.title: f"xl/worksheets/sheet{i}.xml" for i, ws in enumerate(wb_obj.worksheets, 1)}
+def _cmp_rich_xml(old_val, new_val, font=None) -> str:
+    """<is> content of a tracked cell: old value struck through in red, then the new value."""
+    base = _cmp_run_props(font)
+    old_run = (f'<r><rPr>{base}<strike/><color rgb="FFC00000"/></rPr>'
+               f'<t xml:space="preserve">{_cmp_xml_esc(old_val)}</t></r>')
+    if old_val and new_val:
+        props = base + _cmp_run_color(font)
+        rpr = f"<rPr>{props}</rPr>" if props else ""
+        return old_run + f'<r>{rpr}<t xml:space="preserve">  {_cmp_xml_esc(new_val)}</t></r>'
+    if old_val: return old_run
+    return f'<t xml:space="preserve">{_cmp_xml_esc(new_val or "")}</t>'
+
+_CMP_CELL_XML = re.compile(r'<c r="([A-Z]{1,3}[0-9]+)"([^>]*?)(?:/>|>(.*?)</c>)', re.DOTALL)
+# worksheet elements that come after <ignoredErrors> in the OOXML schema order
+_CMP_AFTER_IGNORED = ("<smartTags", "<drawing", "<legacyDrawing", "<picture", "<oleObjects",
+                      "<controls", "<webPublishItems", "<tableParts", "<extLst", "</worksheet>")
+
+def _cmp_patch_sheet_xml(xml_text, rich, fonts, dims):
+    """Write the tracked (rich text) cells in one pass over the sheet XML, and switch off
+    Excel's "number stored as text" flag: struck values and codes are text on purpose."""
+    if rich:
+        def _sub(m):
+            ref = m.group(1)
+            if ref not in rich: return m.group(0)
+            attrs = re.sub(r'\s+t="[^"]*"', '', m.group(2))
+            ov, nv = rich[ref]
+            return f'<c r="{ref}"{attrs} t="inlineStr"><is>{_cmp_rich_xml(ov, nv, fonts.get(ref))}</is></c>'
+        xml_text = _CMP_CELL_XML.sub(_sub, xml_text)
+    body_end = xml_text.find("</sheetData>")
+    if dims and body_end >= 0 and "<ignoredErrors" not in xml_text:
+        found = [p for p in (xml_text.find(tag, body_end) for tag in _CMP_AFTER_IGNORED) if p >= 0]
+        if found:
+            pos = min(found)
+            xml_text = (xml_text[:pos] + f'<ignoredErrors><ignoredError sqref="{dims}" numberStoredAsText="1"/>'
+                        '</ignoredErrors>' + xml_text[pos:])
+    return xml_text
+
+def _cmp_finalize_xml(wb_bytes, wb_obj, rich_map=None) -> bytes:
+    """Post-process the saved workbook: rich-text tracked cells (openpyxl's own rich text
+    would turn every string cell of the sheet into an inline string) and ignoredErrors."""
+    rich_map = rich_map or {}
+    sheets = {f"xl/worksheets/sheet{i}.xml": ws for i, ws in enumerate(wb_obj.worksheets, 1)}
     in_buf = io.BytesIO(wb_bytes); out_buf = io.BytesIO()
     with zipfile.ZipFile(in_buf,"r") as zin:
         with zipfile.ZipFile(out_buf,"w",compression=zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 data = zin.read(item.filename)
-                for sheet_name, cells in rich_map.items():
-                    if sheet_zip_path.get(sheet_name) == item.filename and cells:
-                        xml_text = data.decode("utf-8")
-                        for ref, (ov, nv) in cells.items():
-                            font = wb_obj[sheet_name][ref].font
-                            xml_text = _cmp_replace_cell_rich(xml_text, ref, ov, nv, font)
-                        data = xml_text.encode("utf-8"); break
+                ws = sheets.get(item.filename)
+                if ws is not None:
+                    rich = rich_map.get(ws.title, {})
+                    fonts = {ref: ws[ref].font for ref in rich}
+                    try: dims = ws.calculate_dimension()
+                    except Exception: dims = None
+                    data = _cmp_patch_sheet_xml(data.decode("utf-8"), rich, fonts, dims).encode("utf-8")
                 zout.writestr(item, data)
     return out_buf.getvalue()
 
@@ -4088,29 +4217,27 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
                         _cmp_copy_cell_style(src_c, c); c.fill = _CMP_FILL_ADDED
                     elif cs=="changed":
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
-                        _cmp_copy_cell_style(src_c, c)
                         old_src_c = old_src_ws.cell(i+1,j+1) if old_src_ws else None
-                        old_txt = _cmp_display_text(old_src_c, old_val)
+                        # each value exactly as its page shows it: 1 with format 0.0000 -> "1.0000"
                         new_txt = _cmp_display_text(src_c, new_val)
-                        # difference hidden by rounding: show the unrounded values
-                        if old_txt != new_txt: old_val, new_val = old_txt, new_txt
-                        placeholder = new_val if new_val else old_val
-                        c.value = placeholder if placeholder else None
-                        # "old  new" is text; keep it where the number sat on the original page
-                        if c.alignment.horizontal in (None, "general") and _cmp_to_number(new_val or old_val) is not None:
-                            al = copy.copy(c.alignment); al.horizontal = "right"; c.alignment = al
-                        if placeholder:
-                            ref = f"{get_column_letter(j+1)}{i+1}"
-                            rich_cells.setdefault(ws.title, {})[ref] = (old_val, new_val)
+                        old_txt = _cmp_display_text(old_src_c, old_val, _cmp_fmt_of(src_c))
+                        _cmp_set_value(c, src_c, new_val); _cmp_copy_cell_style(src_c, c)
+                        if old_txt and old_txt != new_txt:
+                            # "old  new" is text: keep it where the number sat on the page
+                            num_like = _cmp_is_number(c.value) if c.value is not None else _cmp_to_number(old_val) is not None
+                            if num_like and c.alignment.horizontal in (None, "general"):
+                                al = copy.copy(c.alignment); al.horizontal = "right"; c.alignment = al
+                            c.value = new_txt or old_txt   # placeholder, rewritten as rich text after saving
+                            rich_cells.setdefault(ws.title, {})[c.coordinate] = (old_txt, new_txt)
+                        # else: newly filled, or both pages show the same text: the proposed value as is
                     else:
                         src_c = new_src_ws.cell(i+1,j+1) if new_src_ws else None
                         _cmp_set_value(c, src_c, new_val)
                         _cmp_copy_cell_style(src_c, c)
             _finalise_inline(ws, new_src_wb, name, new_src_ws)
-    buf = io.BytesIO(); wb.save(buf); raw_out = buf.getvalue()
-    if any(rich_cells.values()):
-        raw_out = _cmp_patch_inline_rich_cells(raw_out, wb, rich_cells)
-    return raw_out
+    wb.properties.description = f"Tracked Pages engine {_CMP_ENGINE_VERSION}, build {_CMP_ENGINE_ID}"
+    buf = io.BytesIO(); wb.save(buf)
+    return _cmp_finalize_xml(buf.getvalue(), wb, rich_cells)
 
 def _cmp_process_file_pair(old_f, new_f, fmt):
     try:
@@ -4181,6 +4308,7 @@ if active_tool == "comparator":
             _ind_gen = st.button("⚙️  Generate Tracked Pages", type="primary",
                                  use_container_width=True, key="cmp_ind_generate_btn",
                                  disabled=not (old_file and new_file))
+            st.markdown(f'<p class="f-hint" style="text-align:center;">Engine {_CMP_ENGINE_VERSION} &middot; build {_CMP_ENGINE_ID}</p>', unsafe_allow_html=True)
 
         if not old_file or not new_file:
             spacer(8)
@@ -4204,7 +4332,7 @@ if active_tool == "comparator":
         else:
             _old_fid  = f"{old_file.name}:{old_file.size}"
             _new_fid  = f"{new_file.name}:{new_file.size}"
-            _cur_fids = (_old_fid, _new_fid)
+            _cur_fids = (_old_fid, _new_fid, _CMP_ENGINE_ID)   # new code -> generate again
             if st.session_state.cmp_file_ids != _cur_fids:
                 st.session_state.cmp_comp_data        = None
                 st.session_state.cmp_tracked_bytes    = None
@@ -4238,7 +4366,7 @@ if active_tool == "comparator":
                         with st.spinner("Generating Tracked Pages (Inline Diff)…"):
                             tracked_bytes = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw)
                     with st.spinner("Building highlighted summary report…"):
-                        report_bytes = _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered_g, new_only_g, deleted_only_g, sheet_stats_g, old_file.name, new_file.name)
+                        report_bytes = _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered_g, new_only_g, deleted_only_g, sheet_stats_g, old_file.name, new_file.name, old_raw, new_raw)
                         report_fname = f"excel_diff_{ts}.xlsx"
                     st.session_state.cmp_comp_data = {
                         "old_sheets":old_sheets,"new_sheets":new_sheets,"ordered":ordered_g,
@@ -4431,6 +4559,7 @@ if active_tool == "comparator":
             _mass_gen = st.button("⚙️  Generate All Tracked Pages", type="primary",
                                   use_container_width=True, key="cmp_mass_generate_btn",
                                   disabled=not (mass_cur and mass_prop))
+            st.markdown(f'<p class="f-hint" style="text-align:center;">Engine {_CMP_ENGINE_VERSION} &middot; build {_CMP_ENGINE_ID}</p>', unsafe_allow_html=True)
 
         if not mass_cur or not mass_prop:
             spacer(8)
@@ -4449,7 +4578,7 @@ if active_tool == "comparator":
         else:
             _mass_cur_fid  = "|".join(sorted(f"{f.name}:{f.size}" for f in mass_cur))
             _mass_prop_fid = "|".join(sorted(f"{f.name}:{f.size}" for f in mass_prop))
-            _mass_fids     = (_mass_cur_fid, _mass_prop_fid)
+            _mass_fids     = (_mass_cur_fid, _mass_prop_fid, _CMP_ENGINE_ID)   # new code -> generate again
             if st.session_state.cmp_mass_file_ids != _mass_fids:
                 st.session_state.cmp_mass_results   = None
                 st.session_state.cmp_mass_zip_bytes = None
@@ -4558,11 +4687,14 @@ if active_tool == "comparator":
                     save_errors = [r for r in ok_results if r.get("save_error")]
                     if _saved_dir:
                         saved_count = len(ok_results) - len(save_errors)
-                        st.success(f"**{saved_count} file(s) saved** to `{_saved_dir}`", icon="✅")
+                        if saved_count: st.success(f"**{saved_count} file(s) saved** to `{_saved_dir}`", icon="✅")
                         if save_errors:
-                            with st.expander(f"⚠️ {len(save_errors)} file(s) could not be saved to disk"):
-                                for r in save_errors:
-                                    st.markdown(f"• `{r.get('proposed_file','?')}` — {r['save_error']}")
+                            # usually the old tracked page is still open in Excel, which locks the file
+                            st.warning(f"**{len(save_errors)} file(s) were NOT saved** to `{_saved_dir}`, so the old copy "
+                                       "is still there. This usually means the file is open in Excel: close it and click "
+                                       "**Generate All Tracked Pages** again, or use the ZIP download below.", icon="⚠️")
+                            for r in save_errors:
+                                st.markdown(f"• `{r.get('proposed_file','?')}` — {r['save_error']}")
                     else:
                         st.info("No save location was set — files available as ZIP download only.", icon="ℹ️")
 

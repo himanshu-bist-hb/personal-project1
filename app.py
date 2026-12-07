@@ -3392,7 +3392,7 @@ elif active_tool != "comparator":
 # ─── TRACKED PAGES COMPARATOR — helper functions ──────────────────────────────
 
 # Shown under the Generate buttons, so it is easy to see which version is running.
-_CMP_ENGINE_VERSION = "v6 (07-Dec-2026)"
+_CMP_ENGINE_VERSION = "v7 (07-Dec-2026)"
 try:    # changes whenever app.py changes: results made by older code are not offered again
     _CMP_ENGINE_ID = hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:7]
 except Exception:
@@ -3766,6 +3766,20 @@ def _cmp_shown_changed(old_src_ws, new_src_ws, row, col, old_val, new_val) -> bo
     n = new_src_ws.cell(row, col) if new_src_ws else None
     return _cmp_display_text(o, old_val, _cmp_fmt_of(n)) != _cmp_display_text(n, new_val)
 
+def _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws) -> bool:
+    """True when a page in both files shows a different value somewhere: a row added
+    or removed that holds a value, or a cell whose shown text differs. The same test
+    that marks a cell on the tracked page, so a difference beyond the decimal places
+    the pages display does not count. Same for Side-by-Side and Inline."""
+    for (i, j), cs in cell_status.items():
+        if cs == "same": continue
+        ov = _cmp_cell_str(old_a.iat[i, j]); nv = _cmp_cell_str(new_a.iat[i, j])
+        if cs != "changed":                     # the whole row was added or removed
+            if ov or nv: return True
+        elif _cmp_shown_changed(old_src_ws, new_src_ws, i + 1, j + 1, ov, nv):
+            return True
+    return False
+
 def _cmp_column_widths(src_ws):
     """Yield (column index, width). openpyxl stores adjacent equal-width columns as
     one min..max entry, so expand it; otherwise numbers can show as ####."""
@@ -3841,10 +3855,12 @@ def _cmp_copy_row_col_dims(src_ws, dst_ws):
 
 # ── Tracked pages Index ───────────────────────────────────────────────────────
 # The same plain one-column Index as the rate pages. The only addition is a light
-# background on an entry: green when the page is new, red when it was deleted.
+# background on an entry: green when the page is new, red when it was deleted, yellow
+# when it shows a changed value. Excel's own Good / Bad / Neutral (yellow) fills.
 _CMP_IDX_FILL = {
     "New":     PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid"),
     "Deleted": PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"),
+    "Changed": PatternFill(start_color="FFEB9C", end_color="FFEB9C", fill_type="solid"),
 }
 
 def _cmp_find_index(src_wb):
@@ -3889,10 +3905,11 @@ def _cmp_sheet_label(name, labels, other_labels, src_wb, df) -> str:
     text = str(value).strip() if value is not None else ""
     return text or name
 
-def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb):
+def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb, changed=()):
     """Fill `ws` like the rate pages' own Index: their title (if they have one) and one
     column of links, one per sheet of the tracked pages in tab order. The only addition:
-    a new page's entry has a light green background, a deleted page's a light red one."""
+    a new page's entry has a light green background, a deleted page's a light red one,
+    and a page in `changed` (shows a changed value, see _cmp_page_changed) a light yellow one."""
     new_idx, old_idx = _cmp_find_index(new_src_wb), _cmp_find_index(old_src_wb)
     new_labels, old_labels = _cmp_index_labels(new_idx), _cmp_index_labels(old_idx)
     src_idx, src_wb = (new_idx, new_src_wb) if new_idx is not None else (old_idx, old_src_wb)
@@ -3924,7 +3941,7 @@ def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, 
             status = "Deleted"
             label = _cmp_sheet_label(name, old_labels, new_labels, old_src_wb, old_sheets.get(name))
         else:
-            status = "New" if name in new_only else ""
+            status = "New" if name in new_only else ("Changed" if name in changed else "")
             label = _cmp_sheet_label(name, new_labels, old_labels, new_src_wb, new_sheets.get(name))
         cell = ws.cell(row, col, label)
         cell.hyperlink = Hyperlink(ref=cell.coordinate, location="'" + sheet.title.replace("'", "''") + "'!A1",
@@ -3938,7 +3955,7 @@ def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, 
         row += 1
 
     # The rate pages' column width (BA/BOP: 100), widened only when a label would not
-    # fit, so a green/red background always covers the whole entry.
+    # fit, so a green/red/yellow background always covers the whole entry.
     src_width = dict(_cmp_column_widths(src_idx)).get(col) if src_idx is not None else None
     ws.column_dimensions[get_column_letter(col)].width = round(max(src_width or 0, min(widest + 2, 120)), 2)
 
@@ -4089,7 +4106,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
         ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
         ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 
-    index_ws = None
+    index_ws = None; changed_pages: Set[str] = set()
     for name in all_names:
         if _cmp_is_index(name):
             # not compared: rebuilt below as the index of the tracked pages
@@ -4141,6 +4158,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["modified"] if has_chg else _CMP_TAB_COLOR["unchanged"]
             new_src_ws = _get_src_ws(new_src_wb, name)
             old_src_ws = _get_src_ws(old_src_wb, name)
+            if _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws): changed_pages.add(name)
             sep_col = nc_new+1; old_start = sep_col+1
             for i in range(nr):
                 rs = row_status.get(i,"same")
@@ -4172,7 +4190,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
             _apply_sbs_dims(ws, new_src_ws, old_src_ws, nc_new, sep_col, nc_old)
             _finalise(ws, sep_col, new_src_wb, name, left_src=new_src_ws, right_src=old_src_ws)
     if index_ws is not None:
-        _cmp_build_tracked_index(wb, index_ws, all_names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb)
+        _cmp_build_tracked_index(wb, index_ws, all_names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb, changed_pages)
     wb.properties.description = f"Tracked Pages engine {_CMP_ENGINE_VERSION}, build {_CMP_ENGINE_ID}"
     buf = io.BytesIO(); wb.save(buf)
     return _cmp_finalize_xml(buf.getvalue(), wb)
@@ -4286,7 +4304,7 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
             ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 
-    index_ws = None
+    index_ws = None; changed_pages: Set[str] = set()
     for name in all_names:
         if _cmp_is_index(name):
             # not compared: rebuilt below as the index of the tracked pages
@@ -4326,6 +4344,7 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             has_chg = (sv.get("changed_cells",0)+sv.get("added_rows",0)+sv.get("deleted_rows",0)) > 0
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["modified"] if has_chg else _CMP_TAB_COLOR["unchanged"]
             new_src_ws = _get_src_ws(new_src_wb, name); old_src_ws = _get_src_ws(old_src_wb, name)
+            if _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws): changed_pages.add(name)
             for i in range(nr):
                 rs = row_status.get(i,"same")
                 for j in range(nc):
@@ -4362,7 +4381,7 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
                         _cmp_copy_cell_style(src_c, c)
             _finalise_inline(ws, new_src_wb, name, new_src_ws)
     if index_ws is not None:
-        _cmp_build_tracked_index(wb, index_ws, all_names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb)
+        _cmp_build_tracked_index(wb, index_ws, all_names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb, changed_pages)
     wb.properties.description = f"Tracked Pages engine {_CMP_ENGINE_VERSION}, build {_CMP_ENGINE_ID}"
     buf = io.BytesIO(); wb.save(buf)
     return _cmp_finalize_xml(buf.getvalue(), wb, rich_cells)

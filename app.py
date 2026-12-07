@@ -3392,7 +3392,7 @@ elif active_tool != "comparator":
 # ─── TRACKED PAGES COMPARATOR — helper functions ──────────────────────────────
 
 # Shown under the Generate buttons, so it is easy to see which version is running.
-_CMP_ENGINE_VERSION = "v5 (07-Dec-2026)"
+_CMP_ENGINE_VERSION = "v6 (07-Dec-2026)"
 try:    # changes whenever app.py changes: results made by older code are not offered again
     _CMP_ENGINE_ID = hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:7]
 except Exception:
@@ -3840,19 +3840,12 @@ def _cmp_copy_row_col_dims(src_ws, dst_ws):
     except: pass
 
 # ── Tracked pages Index ───────────────────────────────────────────────────────
-# Excel's own "Good" / "Bad" colours: a light fill with a dark text colour of the
-# same hue, readable on screen and in print.
+# The same plain one-column Index as the rate pages. The only addition is a light
+# background on an entry: green when the page is new, red when it was deleted.
 _CMP_IDX_FILL = {
     "New":     PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid"),
     "Deleted": PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"),
 }
-_CMP_IDX_TEXT = {"New": "006100", "Deleted": "9C0006"}
-_CMP_IDX_LINK = "0563C1"    # Excel's hyperlink blue
-_CMP_IDX_BDR = Border(      # same light grey grid as the rate page tables
-    left=Side(style="thin", color="C1C1C1"), right=Side(style="thin", color="C1C1C1"),
-    top=Side(style="thin", color="C1C1C1"),  bottom=Side(style="thin", color="C1C1C1"),
-)
-_CMP_IDX_HDR_ROW = 3        # title in row 1, a blank row, then the column headers
 
 def _cmp_find_index(src_wb):
     """The rate pages' own Index sheet, or None."""
@@ -3897,35 +3890,33 @@ def _cmp_sheet_label(name, labels, other_labels, src_wb, df) -> str:
     return text or name
 
 def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, new_sheets, old_src_wb, new_src_wb):
-    """Fill `ws` as the tracked pages' Index: every other sheet of the tracked pages,
-    in tab order, each a link to that sheet. New pages are green, deleted pages red
-    and struck through, and a Status column spells it out for black-and-white print."""
+    """Fill `ws` like the rate pages' own Index: their title (if they have one) and one
+    column of links, one per sheet of the tracked pages in tab order. The only addition:
+    a new page's entry has a light green background, a deleted page's a light red one."""
     new_idx, old_idx = _cmp_find_index(new_src_wb), _cmp_find_index(old_src_wb)
     new_labels, old_labels = _cmp_index_labels(new_idx), _cmp_index_labels(old_idx)
+    src_idx, src_wb = (new_idx, new_src_wb) if new_idx is not None else (old_idx, old_src_wb)
 
-    # Title and font from the rate pages' Index (BA/BOP: "FL - INDEX" in A1; CP's Index
-    # starts straight with links, so its A1 is an entry, not a title).
-    title, title_font, body_font = None, None, None
+    # Layout and look come from the rate pages' Index. BA/BOP: a title in A1 and the
+    # links from A3 (Excel's Hyperlink style); CP: no title, links from A1.
+    title_cell = link_cell = None
     for src in (new_idx, old_idx):
         if src is None: continue
         a1 = src["A1"]
-        if title is None and a1.value not in (None, "") and a1.hyperlink is None:
-            title, title_font = str(a1.value).strip(), a1.font
-        if body_font is None:
-            body_font = next((c.font for row in src.iter_rows() for c in row
-                              if getattr(c, "hyperlink", None) is not None), None)
-    # The title has the rate pages' own font (BA/BOP links carry Excel's "Hyperlink"
-    # style font instead); CP has no title, and its links carry its configured font.
-    base = title_font or body_font
-    font_name = (base.name if base is not None else None) or "Arial"
-    font_size = (base.size if base is not None else None) or 10
-
-    def _font(**kw):
-        return Font(name=font_name, size=font_size, **kw)
+        if title_cell is None and a1.value not in (None, "") and a1.hyperlink is None:
+            title_cell = a1
+        if link_cell is None:
+            link_cell = next((c for row in src.iter_rows() for c in row
+                              if _cmp_link_sheet(getattr(c, "hyperlink", None))), None)
+    if title_cell is not None:
+        _cmp_copy_cell_style(title_cell, ws.cell(1, 1, title_cell.value))
+    first_row = link_cell.row if link_cell is not None else (3 if title_cell is not None else 1)
+    col = link_cell.column if link_cell is not None else 1
 
     # Entries straight from the finished workbook, so the order is exactly the tab order.
     by_tab = {n[:31]: n for n in names}
-    entries = []
+    widest = 0.0
+    row = first_row
     for sheet in wb.worksheets:
         if sheet is ws: continue
         name = by_tab.get(sheet.title, sheet.title)
@@ -3935,52 +3926,28 @@ def _cmp_build_tracked_index(wb, ws, names, new_only, deleted_only, old_sheets, 
         else:
             status = "New" if name in new_only else ""
             label = _cmp_sheet_label(name, new_labels, old_labels, new_src_wb, new_sheets.get(name))
-        entries.append((sheet.title, label, status))
+        cell = ws.cell(row, col, label)
+        cell.hyperlink = Hyperlink(ref=cell.coordinate, location="'" + sheet.title.replace("'", "''") + "'!A1",
+                                   tooltip=f"Go to sheet {sheet.title}")
+        if link_cell is not None:
+            _cmp_copy_cell_style(link_cell, cell)
+        else:
+            cell.font = Font(name="Arial", size=10, color="0563C1", underline="single")
+        if status: cell.fill = _CMP_IDX_FILL[status]
+        widest = max(widest, _cmp_text_width(label, cell.font))
+        row += 1
 
-    tc = ws.cell(1, 1, title or "INDEX")
-    tc.font = copy.copy(title_font) if title_font is not None else _font(bold=True)
-    tc.alignment = Alignment(horizontal="left", vertical="center")
+    # The rate pages' column width (BA/BOP: 100), widened only when a label would not
+    # fit, so a green/red background always covers the whole entry.
+    src_width = dict(_cmp_column_widths(src_idx)).get(col) if src_idx is not None else None
+    ws.column_dimensions[get_column_letter(col)].width = round(max(src_width or 0, min(widest + 2, 120)), 2)
 
-    hr = _CMP_IDX_HDR_ROW
-    for col, text in enumerate(("No.", "Page", "Status"), start=1):
-        c = ws.cell(hr, col, text)
-        c.font = _font(bold=True); c.border = _CMP_IDX_BDR
-        c.alignment = Alignment(horizontal="center", vertical="center")
-
-    page_width = _cmp_text_width("Page", _font(bold=True))
-    for i, (tab, label, status) in enumerate(entries, start=1):
-        r = hr + i
-        color = _CMP_IDX_TEXT.get(status)
-        no_c = ws.cell(r, 1, i)
-        no_c.font = _font(color=color)
-        no_c.alignment = Alignment(horizontal="center", vertical="center")
-        page_c = ws.cell(r, 2, label)
-        page_c.hyperlink = Hyperlink(ref=page_c.coordinate, location="'" + tab.replace("'", "''") + "'!A1",
-                                     tooltip=f"Go to sheet {tab}")
-        page_c.font = _font(color=color or _CMP_IDX_LINK, underline="single", strike=(status == "Deleted"))
-        page_c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
-        st_c = ws.cell(r, 3, status or None)
-        st_c.font = _font(bold=True, color=color)
-        st_c.alignment = Alignment(horizontal="center", vertical="center")
-        for c in (no_c, page_c, st_c):
-            c.border = _CMP_IDX_BDR
-            if status: c.fill = _CMP_IDX_FILL[status]
-        page_width = max(page_width, _cmp_text_width(label, page_c.font))
-
-    ws.column_dimensions["A"].width = 7
-    ws.column_dimensions["B"].width = round(min(max(page_width + 2, 40), 110), 2)
-    ws.column_dimensions["C"].width = 12
-
-    # Print like the rate pages (their header/footer and margins), on one page width,
-    # with the title and column headers repeated on every printed page.
-    src_idx, src_wb = (new_idx, new_src_wb) if new_idx is not None else (old_idx, old_src_wb)
-    if src_idx is not None: _cmp_copy_print_settings(ws, src_wb, src_idx.title)
-    ws.print_title_rows = f"1:{hr}"
-    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
-    ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
-    ws.sheet_view.showGridLines = False
-    ws.freeze_panes = ws.cell(hr + 1, 1).coordinate
-    ws.sheet_properties.tabColor = "0F2942"
+    # Gridlines, tab colour, header/footer and margins as on the rate pages' Index.
+    if src_idx is not None:
+        ws.sheet_view.showGridLines = src_idx.sheet_view.showGridLines
+        if src_idx.sheet_properties.tabColor is not None:
+            ws.sheet_properties.tabColor = copy.copy(src_idx.sheet_properties.tabColor)
+        _cmp_copy_print_settings(ws, src_wb, src_idx.title)
 
 def _cmp_build_summary_sheet(wb, ordered, new_only, deleted_only, sheet_stats, old_fn, new_fn):
     ws = wb.create_sheet("📋 Summary", 0)

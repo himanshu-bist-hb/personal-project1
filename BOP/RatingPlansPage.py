@@ -50,8 +50,9 @@ def clean_company_deviation(df):
     """
     Turn the raw "Company Deviation Factor_Ext" ratebook table into the
     2-column "Underwriting Company Name" / "Company Deviation Factor" table,
-    sorted alphabetically by company name (stable, unambiguous order for a
-    filed manual page; the factor is the value, not the key).
+    sorted alphabetically by company name. That is the Small Market footer's
+    company order; Rating Plans Table 96.C re-sorts it by factor, highest
+    first (see RatingPlans.buildCompanyDeviation).
 
     The ratebook's columns are UnderwritingCompanyCode,
     UnderwritingCompanyDisplay Name and CompanyCodeFactor; columns are matched
@@ -206,10 +207,20 @@ class RatingPlans:
 
     # Builds the Small Market Company Deviation Factor table (Table 96.C),
     # looked up through the usual hierarchy (Small Market -> Applies to All ->
-    # Countrywide) and sorted by company name.
+    # Countrywide) and sorted by Company Deviation Factor, highest first.
+    # Companies with the same factor fall back to company name (A-Z), and a
+    # blank/non-numeric factor sorts last, so the order is always the same.
+    # Only this table is re-sorted: the Small Market footer reads the same
+    # cleaned table but keeps it alphabetical (see _small_market_footer_names).
     # Returns a dataframe
     def buildCompanyDeviation(self):
-        return clean_company_deviation(self.buildDataFrame(COMPANY_DEVIATION_TABLE))
+        table = clean_company_deviation(self.buildDataFrame(COMPANY_DEVIATION_TABLE))
+        return table.sort_values(
+            by=['Company Deviation Factor', 'Underwriting Company Name'],
+            ascending=[False, True],
+            na_position='last',
+            key=lambda s: s.str.lower() if s.name == 'Underwriting Company Name' else s,
+        ).reset_index(drop=True)
 
     # Converts the given pixels to inches (same 7px/char ratio ExcelSettingsBOP
     # uses internally for its own Table Layout column widths).

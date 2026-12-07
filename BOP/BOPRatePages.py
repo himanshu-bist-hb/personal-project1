@@ -158,8 +158,9 @@ def _merge_small_market(sm_tables, ata_tables):
 
 def _small_market_footer_names(rate_tables) -> List[str]:
     """Company names for the Small Market footer: every company in the
-    "Company Deviation Factor_Ext" table, same hierarchy and sort as the
-    Rating Plans Table 96.C."""
+    "Company Deviation Factor_Ext" table, same hierarchy as the Rating Plans
+    Table 96.C but listed alphabetically (Table 96.C itself is sorted by
+    factor, highest first)."""
     for source in ("NGIC", "CW"):
         raw = (rate_tables.get(source) or {}).get(RatingPlansPage.COMPANY_DEVIATION_TABLE)
         if raw:

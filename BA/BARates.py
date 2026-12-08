@@ -55,6 +55,16 @@ warnings.simplefilter("once", Um_Unstacked_Warning)
 warnings.simplefilter("ignore", DeprecationWarning)
 warnings.simplefilter("ignore", FutureWarning)
 
+# Rule 297 states whose page is ONE per-policy table, Limit | UM | UIM, under an intro
+# line (instead of separate UM and UIM tables under "Single Limits ..." subtitles).
+# The table is built from the state's "297 UI - Non Stacked (T1)" row: its UM table in
+# the privatepassenger slot, its UIM table in the nonprivatepassenger slot. The state's
+# other 297 Map tables are not built (MT's Table 3, UIM alone, would repeat the UIM column).
+# State -> intro line, shown with a blank row above it, as on the filed page.
+RULE_297_COMBINED_UM_UIM = {
+    "MT": "Charge the following rate for UM and UIM per policy:",
+}
+
 def log_exceptions(func):
     def wrapper(*args, **kwargs):
         company = args[1] if len(args) > 1 else kwargs.get('company', None)
@@ -5915,14 +5925,21 @@ class Auto:
             # Ghost columns existing in sheets, below is a subset
             # The ghost column will of type None, even the column name (hence str(col)).
             limit_prefixes = ('UninsuredMotoristCombined', 'UnderinsuredMotoristCombined', 'UninsuredMotoristPropertyDamage')
-            col_1 = [col for col in table_1.columns if str(col).startswith(limit_prefixes)]
-            col_2 = [col for col in table_2.columns if str(col).startswith(limit_prefixes)]
 
-            # No limit column (e.g. MT's own UM/UIM tables): say which table and what it
-            # has, instead of failing with "list index out of range".
+            def limit_columns(table):
+                cols = [col for col in table.columns if str(col).startswith(limit_prefixes)]
+                # MT's own tables (UninsuredMotoristPremiumMT_Ext, UnderinsuredMotoristPremiumMT_Ext)
+                # name their limit column plain "Limit"; only used when no prefixed column exists.
+                return cols or [col for col in table.columns if str(col) == "Limit"]
+
+            col_1 = limit_columns(table_1)
+            col_2 = limit_columns(table_2)
+
+            # No limit column: say which table and what it has, instead of failing
+            # with "list index out of range".
             for sheet, table, cols in ((sheet_1, table_1, col_1), (sheet_2, table_2, col_2)):
                 if not cols:
-                    raise ValueError(f"no UM/UIM limit column (a name starting with {', '.join(limit_prefixes)}) "
+                    raise ValueError(f"no UM/UIM limit column (\"Limit\" or a name starting with {', '.join(limit_prefixes)}) "
                                      f"in ratebook table {sheet}; its columns are {[str(c) for c in table.columns]}")
 
             table_1 = table_1[[col_1[0], "BasePremium"]]
@@ -5935,14 +5952,16 @@ class Auto:
             # Mapping column names
             col_names = column_names[table_num]
 
-            if self.StateAbb == "MT":
+            # Combined per-policy table: UM table in the PPT slot, UIM table in the non-PPT slot.
+            if self.StateAbb in RULE_297_COMBINED_UM_UIM and table_num == 1:
                 col_names = ["Limit", "UM", "UIM"]
 
             output_table.columns = col_names
 
             # Sorting first column by changing values into integers, sorting, then returning them back to strings.
+            # astype(str): limits can be text ("50,000") or numbers, depending on the ratebook.
             output_table = output_table.replace(r'^\s*$', np.nan, regex=True).dropna()
-            output_table[output_table.columns[0]] = output_table[output_table.columns[0]].str.replace(',', '').astype(float)
+            output_table[output_table.columns[0]] = output_table[output_table.columns[0]].astype(str).str.replace(',', '').astype(float)
             output_table.sort_values(by=output_table.columns[0], inplace=True)
             output_table = output_table[output_table[output_table.columns[0]].astype(float).isin(limits_list)]
             output_table[output_table.columns[0]] = output_table[output_table.columns[0]].apply(lambda x: f"{x:,.0f}")
@@ -8057,6 +8076,13 @@ class Auto:
             col_letter = get_column_letter(col_idx)
             ws.column_dimensions[col_letter].width = self.pixelsToInches(100)
 
+        # Combined Limit | UM | UIM page (MT): wide Limit column, narrow rate columns, as filed.
+        combined_intro = RULE_297_COMBINED_UM_UIM.get(self.StateAbb)
+        if combined_intro:
+            ws.column_dimensions['A'].width = self.pixelsToInches(130)
+            ws.column_dimensions['B'].width = self.pixelsToInches(64)
+            ws.column_dimensions['C'].width = self.pixelsToInches(64)
+
         # Apply Bold font to A1
         ws['A1'].font = bold_font
         for row in ws.iter_rows():
@@ -8070,11 +8096,17 @@ class Auto:
                     if cell.coordinate == 'A1':
                         cell.font = Font(bold=True, name='Arial', size=10)
 
+                    elif combined_intro and str(cell.value) == combined_intro:
+                        # Intro line of the combined page: plain text running across the
+                        # columns (no border, no wrap), not a table cell.
+                        cell.font = Font(name='Arial', size=10)
+                        cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=False)
+
                     elif (str(cell.value).startswith("Single Limits") or str(cell.value).startswith("Uninsured Motorists")): # Rule name
                         cell.font = Font(italic=True, name='Arial', size=10)
                         cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=False)
 
-                    elif str(cell.value) in ['Limit', 'PPT','Total Number of Exposures', 'Other Than PPT',"Non-owned-Autos Per Employee", "Hired Autos per $100 Cost of Hire"]:
+                    elif str(cell.value) in ['Limit', 'PPT','Total Number of Exposures', 'Other Than PPT',"Non-owned-Autos Per Employee", "Hired Autos per $100 Cost of Hire", 'UM', 'UIM']:
                         if str(cell.value) == 'Limit':
                             start_row = cell.row
                             col = cell.column
@@ -10810,15 +10842,20 @@ class Auto:
 
         non_blank_cols = map_297.loc[map_297['State'] == self.StateAbb].dropna(axis=1).columns[1:]  # Exclude the 'State' column
 
-        # Each table is built on its own. One that cannot be built (e.g. MT, whose UM/UIM
-        # tables are laid out differently) is left off with a printed warning that says why,
+        # One combined Limit | UM | UIM table (see RULE_297_COMBINED_UM_UIM): only Table 1 is
+        # built, and the intro line takes the place of its subtitle.
+        combined_intro = RULE_297_COMBINED_UM_UIM.get(self.StateAbb)
+        build_cols = [c for c in non_blank_cols if c == "Table 1"] if combined_intro else list(non_blank_cols)
+
+        # Each table is built on its own. One that cannot be built (e.g. a ratebook table
+        # without a limit column) is left off with a printed warning that says why,
         # instead of stopping the whole run; the full error also goes to the log. (The old
         # blanket "except: pass" hid these errors; they are reported here, not swallowed.)
         company_table_cols = {name: [] for name in available_companies}  # 297 Map columns actually built
         failures = {}  # (297 Map column, reason) -> companies
         for company in available_companies:
             tables = []
-            for col in non_blank_cols:
+            for col in build_cols:
                 table_num = int(col.split(' ')[-1])  # Assuming column names are like 'Table 1', 'Table 2', etc.
                 table = None
                 try:
@@ -10851,6 +10888,8 @@ class Auto:
             # Filter out NaN values and convert to list
             rule_names = map_297.loc[map_297['State'] == self.StateAbb].dropna(axis=1).values.tolist()[0][1:]  # Not grabbing state name
             subtitle_of = dict(zip(non_blank_cols, rule_names))  # 297 Map column -> subtitle
+            if combined_intro:
+                subtitle_of["Table 1"] = combined_intro
 
             # Store in shared so _page_rule_451 can use them
             shared["rule_names_check"] = rule_names_check
@@ -10868,7 +10907,8 @@ class Auto:
                         # Subtitles of the tables this company actually has: subtitles and tables
                         # are paired by position, so a table left off must take its subtitle with it.
                         cluster_rule_names = [subtitle_of[c] for c in company_table_cols[company_name]]
-                        RatePages.generateWorksheetTablesX('Rule 297 ' + self.title_company_name,'RULE 297. UNINSURED MOTORISTS INSURANCE ' + self.title_company_name, cluster_rule_names, company_tables_list[company_name], True, True)
+                        RatePages.generateWorksheetTablesX('Rule 297 ' + self.title_company_name,'RULE 297. UNINSURED MOTORISTS INSURANCE ' + self.title_company_name, cluster_rule_names, company_tables_list[company_name], True, True,
+                                                           first_row=3 if combined_intro else 2)  # blank row above the intro line
                         self.overideFooter(RatePages.getWB()['Rule 297 ' + self.title_company_name], company_group)
 
         _wb = RatePages.getWB()
@@ -11787,8 +11827,7 @@ class Auto:
         self.nesting()
         state_sheet_exceptions = pd.read_excel(BA_INPUT_FILE, sheet_name=None, engine='openpyxl')
 
-        if self.StateAbb == "MT":
-            print("Warning: Rule 297 will not be correct.")
+        # (MT's Rule 297 is built: one combined Limit | UM | UIM table, see RULE_297_COMBINED_UM_UIM.)
         if self.StateAbb == "DC":
             print("Warning: Additional PIP Base Rate Tables for 222, 232, 239 will be absent.")
         if self.StateAbb == "MI":

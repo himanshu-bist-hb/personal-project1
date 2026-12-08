@@ -537,14 +537,17 @@ class Excel:
     # --------------------------------------------------------------------------
 
     def generateWorksheetTablesX(self, wsTitle, tableTitle, tableSubtitles,
-                                 dfs, useIndex, useHeader):
+                                 dfs, useIndex, useHeader, first_row=2):
         """
         Generalized generator that writes each df preceded by its own subtitle.
         Uses formatWorksheetX (minimal cell styling) rather than formatWorksheetClass.
+
+        first_row: row of the first subtitle (default 2, right under the title);
+        3 leaves a blank row between the title and the first subtitle.
         """
         ws = self.wb.create_sheet(title=wsTitle)
         ws["A1"] = tableTitle
-        current_row = 2
+        current_row = first_row
 
         for i, df in enumerate(dfs):
             subtitle = tableSubtitles[i] if i < len(tableSubtitles) else ""

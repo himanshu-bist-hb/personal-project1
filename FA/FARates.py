@@ -1535,8 +1535,7 @@ class Auto(_BABase):
         )
 
         # State-specific warnings
-        if self.StateAbb == "MT":
-            print("Warning: Rule 297 will not be correct.")
+        # (MT's Rule 297 is built: one combined Limit | UM | UIM table, see BA RULE_297_COMBINED_UM_UIM.)
         if self.StateAbb == "DC":
             print("Warning: Additional PIP Base Rate Tables for 222, 232, 239 will be absent.")
         if self.StateAbb == "MI":

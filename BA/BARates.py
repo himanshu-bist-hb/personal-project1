@@ -2532,6 +2532,9 @@ class Auto:
         """Deductibles on this rule are very inconsistent state by state. Additionally, full glass states get an extra column."""
 
         factor_table = pd.DataFrame(self.rateTables[company]['PhysicalDamageDeductibleFactors_Ext'][1:], index=None, columns=self.rateTables[company]['PhysicalDamageDeductibleFactors_Ext'][0])
+        # Only the columns this table uses: any other column (e.g. one with a blank header
+        # from a stray cell beside the ratebook table) would be carried through every merge below.
+        factor_table = factor_table[["VehicleAndCoverageType", "Deductible", "Factor"]].copy()
 
         # Function to clean the Factor column
         # Super weird bug, Factor column reads in "=Round(0.XXXXXXXXXX,3)" instead of the rounded float. This is a function to fix that.
@@ -2629,6 +2632,9 @@ class Auto:
         """Deductibles on this rule are very inconsistent state by state. Additionally, full glass states get an extra column."""
 
         factor_table = pd.DataFrame(self.rateTables[company]['PhysicalDamageDeductibleFactors_Ext'][1:], index=None, columns=self.rateTables[company]['PhysicalDamageDeductibleFactors_Ext'][0])
+        # Only the columns this table uses: any other column (e.g. one with a blank header
+        # from a stray cell beside the ratebook table) would break the chain of merges below.
+        factor_table = factor_table[["VehicleAndCoverageType", "Deductible", "Factor"]].copy()
 
         # Function to clean the Factor column
         # Super weird bug, Factor column reads in "=Round(0.XXXXXXXXXX,3)" instead of the rounded float. This is a function to fix that.
@@ -2737,6 +2743,10 @@ class Auto:
         """Deductibles on this rule are very inconsistent state by state. Additionally, full glass states get an extra column."""
 
         factor_table = pd.DataFrame(self.rateTables[company]['ZoneRatedVehiclesDeductibleDiscountFactors_Ext'][1:], index=None, columns=self.rateTables[company]['ZoneRatedVehiclesDeductibleDiscountFactors_Ext'][0])
+        # Only the columns this table uses: any other column (e.g. one with a blank header
+        # from a stray cell beside the ratebook table) would break the chain of merges below
+        # ("duplicate columns {'None_x'}", seen on the KY Small Market ratebook).
+        factor_table = factor_table[["Vehicle And Coverage Type", "Deductible Amount", "Factor"]].copy()
 
         # Function to clean the Factor column
         # Super weird bug, Factor column reads in "=Round(0.XXXXXXXXXX,3)" instead of the rounded float. This is a function to fix that.

@@ -79,3 +79,15 @@
 2026-10-22 19:22:12,056 - BA.BARatePages - INFO - Company 'CW': 1 tables
 2026-10-22 19:22:13,794 - pikepdf._core - INFO - pikepdf C++ to Python logger bridge initialized
 2026-10-22 19:22:26,978 - pikepdf._core - INFO - pikepdf C++ to Python logger bridge initialized
+2026-12-08 19:44:54,538 - BA.BARatePages - INFO - Company 'SM': ignored empty columns right of the table on: ZoneRatedVehiclesDeductibleDiscountFactors_Ext, SpacesOnly
+2026-12-08 19:44:54,775 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:44:55,016 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:44:55,085 - BA.BARatePages - INFO - Company 'SM': ignored empty columns right of the table on: SpacesOnly
+2026-12-08 19:44:55,295 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:44:55,511 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:45:21,235 - BA.BARatePages - INFO - Company 'SM': ignored empty columns right of the table on: ZoneRatedVehiclesDeductibleDiscountFactors_Ext, SpacesOnly
+2026-12-08 19:45:21,545 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:45:21,743 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:45:21,790 - BA.BARatePages - INFO - Company 'SM': ignored empty columns right of the table on: SpacesOnly
+2026-12-08 19:45:21,994 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success
+2026-12-08 19:45:22,172 - root - INFO - Attempting company: NAFF in buildRule298Zone: Success

@@ -238,6 +238,37 @@ def process_sheet(sheet) -> Tuple[Optional[str], Optional[List]]:
     return sheet[SHEET_ID_CELL].value, cells
 
 
+def _is_blank(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def drop_blank_trailing_columns(rows: List[List]) -> Tuple[List[List], int]:
+    """
+    Remove the columns at the right edge of a table that are blank in every
+    row, header included.  Returns (rows, number of columns removed).
+
+    Why?
+        A sheet's used range can run past its table (a cell that was formatted,
+        or typed in and then cleared).  process_sheet reads up to that edge, so
+        those columns arrive with a blank (None) header and ride along into
+        every table built from the sheet: a chain of merges then fails with
+        "duplicate columns {'None_x'}" (KY Small Market, Rule 298.B.3), blank
+        columns can reach the rate pages, and the LCM / company deviation step
+        (BARates.process_ratebook multiplies the last value of each row) finds
+        the blank instead of the factor.
+
+    Only columns with nothing at all in them are removed, and at least two
+    columns are always kept, as callers read the second column of a table.
+    """
+    width = max((len(row) for row in rows), default=0)
+    keep = width
+    while keep > 2 and all(len(row) < keep or _is_blank(row[keep - 1]) for row in rows):
+        keep -= 1
+    if keep == width:
+        return rows, 0
+    return [row[:keep] for row in rows], width - keep
+
+
 def process_ratebook(
     company: str,
     company_file: Union[pd.ExcelFile, str],
@@ -282,12 +313,20 @@ def process_ratebook(
         return company, None
 
     rate_tables: Dict[str, Any] = {}
+    trimmed: List[str] = []
     for sheet in wb:
         sheet_id, cells = process_sheet(sheet)
         if sheet_id is not None:
+            if cells and isinstance(cells[0], list):   # multi-column table
+                cells, dropped = drop_blank_trailing_columns(cells)
+                if dropped:
+                    trimmed.append(str(sheet_id))
             rate_tables[sheet_id] = cells
 
     wb.close()   # release the file handle — critical for read_only workbooks
+    if trimmed:
+        logger.info("Company '%s': ignored empty columns right of the table on: %s", company, ", ".join(trimmed))
+        print(f"  {company}: ignored empty columns right of the table on {len(trimmed)} sheet(s): {', '.join(trimmed)}")
     return company, rate_tables
 
 

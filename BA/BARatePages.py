@@ -75,6 +75,7 @@ from config.constants import (
     SHEET_ID_CELL,
     SKIP_SHEET_SUFFIX,
     STATE_ABBREVIATIONS,
+    BA_INPUT_FILE,
 )
 
 # A lightweight typed container for the metadata we pull from Rate Book Details
@@ -269,6 +270,41 @@ def drop_blank_trailing_columns(rows: List[List]) -> Tuple[List[List], int]:
     return [row[:keep] for row in rows], width - keep
 
 
+_LCM_MAPPED_SHEETS: Optional[frozenset] = None
+
+
+def _lcm_mapped_sheets() -> frozenset:
+    """Tables the LCM / company deviation step multiplies (BA Input File, "LCM-Comp Dev Mapping")."""
+    global _LCM_MAPPED_SHEETS
+    if _LCM_MAPPED_SHEETS is None:
+        try:
+            mapping = pd.read_excel(BA_INPUT_FILE, sheet_name="LCM-Comp Dev Mapping")
+            _LCM_MAPPED_SHEETS = frozenset(mapping["sheetnames"].dropna().astype(str))
+        except Exception as exc:
+            logger.warning("Could not read the LCM mapping from %s: %s", BA_INPUT_FILE, exc)
+            _LCM_MAPPED_SHEETS = frozenset()
+    return _LCM_MAPPED_SHEETS
+
+
+def _report_trimmed_sheets(company: str, trimmed: List[str]) -> None:
+    """
+    Real ratebooks have empty columns beside the table on hundreds of sheets
+    (mostly the ones whose B6 says "Description"), so the full list goes to the
+    log only.  The console gets a note only for a table the LCM / company
+    deviation step uses: that step multiplies the last value of each row, which
+    used to be the blank, so the factor on that table's rate page can change.
+    """
+    counts: Dict[str, int] = {}
+    for name in trimmed:
+        counts[name] = counts.get(name, 0) + 1
+    logger.info("Company '%s': ignored empty columns right of the table on %d sheet(s): %s", company, len(trimmed),
+                ", ".join(f"{name} (x{n})" if n > 1 else name for name, n in sorted(counts.items())))
+    lcm_tables = sorted(set(trimmed) & _lcm_mapped_sheets())
+    if lcm_tables:
+        print(f"  Note ({company}): the LCM / company deviation is now applied to {', '.join(lcm_tables)}; "
+              f"before, an empty column beside the table made it skip.")
+
+
 def process_ratebook(
     company: str,
     company_file: Union[pd.ExcelFile, str],
@@ -325,8 +361,7 @@ def process_ratebook(
 
     wb.close()   # release the file handle — critical for read_only workbooks
     if trimmed:
-        logger.info("Company '%s': ignored empty columns right of the table on: %s", company, ", ".join(trimmed))
-        print(f"  {company}: ignored empty columns right of the table on {len(trimmed)} sheet(s): {', '.join(trimmed)}")
+        _report_trimmed_sheets(company, trimmed)
     return company, rate_tables
 
 

@@ -3,7 +3,7 @@ SCRIPT 2 — JSON to Excel
 Usage: python json_to_excel.py
 
 Reads ba_input_data.json from the current directory and reconstructs
-BA Input File.xlsx with all original sheets, column headers, and data.
+BA/BA Input File.xlsx with all original sheets, column headers, and data.
 """
 
 import json
@@ -13,7 +13,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 INPUT_FILE  = "ba_input_data.json"
-OUTPUT_FILE = "BA Input File.xlsx"
+OUTPUT_FILE = os.path.join("BA", "BA Input File.xlsx")   # where the app reads it (config/constants.py)
 
 
 def style_header_row(ws, num_cols):
@@ -59,6 +59,7 @@ def json_to_excel(input_path, output_path):
     with open(input_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
         for sheet_name, rows in data.items():
             if not rows:

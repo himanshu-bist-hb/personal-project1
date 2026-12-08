@@ -31,7 +31,7 @@ tasks: adding a rule, removing a rule, and changing a rule.
 | `FA/FApagebreaks.py` | FA page breaks — inherits BA rules, add FA ones here |
 | `FARatePages.py` | Top-level orchestrator for Farm Auto |
 | `config/constants.py` | **Single source of truth** for file paths, company names, fonts |
-| `BA Input File.xlsx` | Required input data: LCM mappings, state exceptions, etc. |
+| `BA/BA Input File.xlsx` | Required input data: LCM mappings, state exceptions, etc. |
 
 ---
 

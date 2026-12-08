@@ -5913,9 +5913,17 @@ class Auto:
                         table_2 = table_2.drop(columns=[column])
 
             # Ghost columns existing in sheets, below is a subset
-            # The ghost column will of type None, even the column name.
-            col_1 = [col for col in table_1.columns if (col.startswith('UninsuredMotoristCombined') or col.startswith('UnderinsuredMotoristCombined') or col.startswith('UninsuredMotoristPropertyDamage'))]
-            col_2 = [col for col in table_2.columns if (col.startswith('UninsuredMotoristCombined') or col.startswith('UnderinsuredMotoristCombined') or col.startswith('UninsuredMotoristPropertyDamage'))]
+            # The ghost column will of type None, even the column name (hence str(col)).
+            limit_prefixes = ('UninsuredMotoristCombined', 'UnderinsuredMotoristCombined', 'UninsuredMotoristPropertyDamage')
+            col_1 = [col for col in table_1.columns if str(col).startswith(limit_prefixes)]
+            col_2 = [col for col in table_2.columns if str(col).startswith(limit_prefixes)]
+
+            # No limit column (e.g. MT's own UM/UIM tables): say which table and what it
+            # has, instead of failing with "list index out of range".
+            for sheet, table, cols in ((sheet_1, table_1, col_1), (sheet_2, table_2, col_2)):
+                if not cols:
+                    raise ValueError(f"no UM/UIM limit column (a name starting with {', '.join(limit_prefixes)}) "
+                                     f"in ratebook table {sheet}; its columns are {[str(c) for c in table.columns]}")
 
             table_1 = table_1[[col_1[0], "BasePremium"]]
             table_2 = table_2[[col_2[0], "BasePremium"]]
@@ -6062,19 +6070,22 @@ class Auto:
                         table_2 = table_2[table_2[column] == value]
                         table_2 = table_2.drop(columns=[column])
 
-            index_cols_t1 = [col for col in table_1.columns if (
-                        col.startswith('UninsuredMotoristCombinedSingleLimitText') or col.startswith(
-                    'UnderinsuredMotoristCombinedSingleLimitText'))]
-            index_cols_t2 = [col for col in table_2.columns if (
-                        col.startswith('UninsuredMotoristCombinedSingleLimitText') or col.startswith(
-                    'UnderinsuredMotoristCombinedSingleLimitText'))]
+            # str(col): a ghost column's name is None
+            limit_prefixes = ('UninsuredMotoristCombinedSingleLimitText', 'UnderinsuredMotoristCombinedSingleLimitText')
+            count_prefixes = ('UninsuredMotoristVehicleCount', 'UnderinsuredMotoristVehicleCount')
+            index_cols_t1 = [col for col in table_1.columns if str(col).startswith(limit_prefixes)]
+            index_cols_t2 = [col for col in table_2.columns if str(col).startswith(limit_prefixes)]
 
-            col_1 = [col for col in table_1.columns if (
-                        col.startswith('UninsuredMotoristVehicleCount') or col.startswith(
-                    'UnderinsuredMotoristVehicleCount'))]
-            col_2 = [col for col in table_2.columns if (
-                        col.startswith('UninsuredMotoristVehicleCount') or col.startswith(
-                    'UnderinsuredMotoristVehicleCount'))]
+            col_1 = [col for col in table_1.columns if str(col).startswith(count_prefixes)]
+            col_2 = [col for col in table_2.columns if str(col).startswith(count_prefixes)]
+
+            # A table without these columns: say which table and what it has,
+            # instead of failing with "list index out of range".
+            for sheet, table, found, kind in ((sheet_1, table_1, index_cols_t1, limit_prefixes), (sheet_2, table_2, index_cols_t2, limit_prefixes),
+                                              (sheet_1, table_1, col_1, count_prefixes), (sheet_2, table_2, col_2, count_prefixes)):
+                if not found:
+                    raise ValueError(f"no column with a name starting with {' or '.join(kind)} in ratebook table {sheet}; "
+                                     f"its columns are {[str(c) for c in table.columns]}")
 
             table_1 = table_1[
                 (table_1[index_cols_t1[0]] != 'Not Applicable') & (table_1[index_cols_t1[0]] != 'No Coverage')
@@ -10799,21 +10810,35 @@ class Auto:
 
         non_blank_cols = map_297.loc[map_297['State'] == self.StateAbb].dropna(axis=1).columns[1:]  # Exclude the 'State' column
 
-        # Removed try/except to surface errors if Rule 297 fails to build
+        # Each table is built on its own. One that cannot be built (e.g. MT, whose UM/UIM
+        # tables are laid out differently) is left off with a printed warning that says why,
+        # instead of stopping the whole run; the full error also goes to the log. (The old
+        # blanket "except: pass" hid these errors; they are reported here, not swallowed.)
+        company_table_cols = {name: [] for name in available_companies}  # 297 Map columns actually built
+        failures = {}  # (297 Map column, reason) -> companies
         for company in available_companies:
             tables = []
             for col in non_blank_cols:
                 table_num = int(col.split(' ')[-1])  # Assuming column names are like 'Table 1', 'Table 2', etc.
                 table = None
-                if table_num in [1, 2, 3, 4, 5, 6, 10]:
-                    table = self.build297Table_unstacked(company, table_num)
-                elif table_num in [7, 8, 9]:
-                    table = self.build297Table_stacked(company, table_num)
+                try:
+                    if table_num in [1, 2, 3, 4, 5, 6, 10]:
+                        table = self.build297Table_unstacked(company, table_num)
+                    elif table_num in [7, 8, 9]:
+                        table = self.build297Table_stacked(company, table_num)
+                except Exception as e:
+                    logging.error(f"Rule 297 {col} for {company} ({self.StateAbb}) was not built: {e}", exc_info=True)
+                    failures.setdefault((col, f"{type(e).__name__}: {e}"), []).append(company)
                 if table is not None:
                     tables.append(table)
+                    company_table_cols[company].append(col)
 
             # Store tables directly
             company_tables_list[company] = tables
+
+        for (col, reason), companies in failures.items():
+            print(f"Warning: Rule 297 {col} ({self.StateAbb}) was not built for {', '.join(companies)} "
+                  f"and is left off the rate pages. Reason: {reason}")
 
         # Prevents code from breaking by trying to compare/insert empty dataframes.
         if company_tables_list:
@@ -10825,6 +10850,7 @@ class Auto:
 
             # Filter out NaN values and convert to list
             rule_names = map_297.loc[map_297['State'] == self.StateAbb].dropna(axis=1).values.tolist()[0][1:]  # Not grabbing state name
+            subtitle_of = dict(zip(non_blank_cols, rule_names))  # 297 Map column -> subtitle
 
             # Store in shared so _page_rule_451 can use them
             shared["rule_names_check"] = rule_names_check
@@ -10839,7 +10865,10 @@ class Auto:
                         self.title_company_name = company_group
                         if len(company_clusters) == 1:
                             self.title_company_name = ""
-                        RatePages.generateWorksheetTablesX('Rule 297 ' + self.title_company_name,'RULE 297. UNINSURED MOTORISTS INSURANCE ' + self.title_company_name, rule_names, company_tables_list[company_name], True, True)
+                        # Subtitles of the tables this company actually has: subtitles and tables
+                        # are paired by position, so a table left off must take its subtitle with it.
+                        cluster_rule_names = [subtitle_of[c] for c in company_table_cols[company_name]]
+                        RatePages.generateWorksheetTablesX('Rule 297 ' + self.title_company_name,'RULE 297. UNINSURED MOTORISTS INSURANCE ' + self.title_company_name, cluster_rule_names, company_tables_list[company_name], True, True)
                         self.overideFooter(RatePages.getWB()['Rule 297 ' + self.title_company_name], company_group)
 
         _wb = RatePages.getWB()

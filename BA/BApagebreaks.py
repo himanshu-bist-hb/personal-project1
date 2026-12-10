@@ -1690,9 +1690,11 @@ def export_to_pdf(xlsx_path, pdf_path, progress_callback=None, exclude_sheets=No
     local_xlsx = None
     onedrive = os.environ.get("OneDrive", "")
     if onedrive and xlsx_path.lower().startswith(os.path.normpath(onedrive).lower()):
+        # keep the workbook's own extension: Excel won't open an .xlsm / .xls
+        # whose name says .xlsx (for .xlsx workbooks this is unchanged)
         local_xlsx = os.path.join(
             tempfile.gettempdir(),
-            f"~rate_pages_src_{os.getpid()}.xlsx",
+            f"~rate_pages_src_{os.getpid()}{os.path.splitext(xlsx_path)[1] or '.xlsx'}",
         )
         t0 = time.perf_counter()
         shutil.copy2(xlsx_path, local_xlsx)

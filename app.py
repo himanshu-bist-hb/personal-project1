@@ -1,10 +1,15 @@
 # ba_rate_pages_app.py  —  streamlit run app.py
 
 import copy
+import glob
 import hashlib
 import io
+import json
 import os
 import re
+import shutil
+import tempfile
+import time
 from decimal import Decimal, ROUND_HALF_UP
 import zipfile
 from datetime import datetime
@@ -225,6 +230,19 @@ st.session_state.setdefault("cmp_mass_fmt",            None)
 st.session_state.setdefault("cmp_mass_scope",          None)
 st.session_state.setdefault("cmp_mass_save_dir",       None)
 st.session_state.setdefault("cmp_mass_output_path",    "")
+
+# ─── Excel to PDF session state ──────────────────────────────────────────────
+st.session_state.setdefault("pdf_files",    [])        # [{"path": abs path, "include": bool}], in the order added
+st.session_state.setdefault("pdf_tbl_ver",  0)         # bumped to redraw the file table after an edit
+st.session_state.setdefault("pdf_step",     "idle")    # "idle" | "processing"
+st.session_state.setdefault("pdf_job",      None)      # the options captured when Generate was clicked
+st.session_state.setdefault("pdf_results",  None)      # one dict per file of the last run
+st.session_state.setdefault("pdf_notice",   None)      # (kind, text) shown once after adding files
+st.session_state.setdefault("pdf_last_dir", "")        # where the file / folder pickers open next
+st.session_state.setdefault("pdf_run_no",   0)         # bumped after each run: fresh "OK to close Excel" tick box
+
+# Pages reached from the sidebar's Analytics Services (not a line of business).
+_SERVICE_TOOLS = ("comparator", "pdf_converter")
 
 LOB_NAV = [("Business Auto","🚗"),
     ("Farm Auto",         "🚜"),
@@ -755,7 +773,7 @@ with st.sidebar:
 
     # When in comparator mode, deselect the radio (index=None) so that clicking
     # the already-active LOB still registers as a new selection and triggers a rerun.
-    _radio_idx = None if st.session_state.active_tool == "comparator" else current_idx
+    _radio_idx = None if st.session_state.active_tool in _SERVICE_TOOLS else current_idx
 
     chosen = st.radio(
         "lob_selector",
@@ -768,7 +786,7 @@ with st.sidebar:
     # Derive the plain LOB name from the chosen option label
     if chosen is not None:
         chosen_lob = LOB_NAMES[LOB_OPTIONS.index(chosen)]
-        if chosen_lob != st.session_state.lob or st.session_state.active_tool == "comparator":
+        if chosen_lob != st.session_state.lob or st.session_state.active_tool in _SERVICE_TOOLS:
             st.session_state.lob         = chosen_lob
             st.session_state.run_status  = "idle"
             st.session_state.active_tool = "rate_pages"
@@ -891,10 +909,19 @@ with st.sidebar:
         st.rerun()
     st.markdown('</div>', unsafe_allow_html=True)
 
+    _is_pdf = st.session_state.active_tool == "pdf_converter"
+    st.markdown(f'<div class="svc-btn-wrap {"svc-active" if _is_pdf else "svc-inactive"}">', unsafe_allow_html=True)
+    if st.button("📄  Excel to PDF", key="btn_pdf_converter", use_container_width=True):
+        st.session_state.active_tool = "pdf_converter"
+        st.rerun()
+    st.markdown('</div>', unsafe_allow_html=True)
+
 
 # ─── HEADER ───────────────────────────────────────────────────────────────────
 active_lob  = st.session_state.lob
 active_tool = st.session_state.active_tool
+if active_tool != "pdf_converter":
+    st.session_state._pdf_on_page = False      # Excel to PDF puts its options back on return
 
 LOB_ICONS = {"Business Auto":"🚗","General Liability":"⚖️","Farm Auto":"🚜","Property":"🏠","Business Owners Policy":"🏢","Commercial Property":"🏬"}
 LOB_SUBS  = {
@@ -926,6 +953,28 @@ if active_tool == "comparator":
                   color:#0D3F7A;margin:0 0 5px;">Compare Rate Pages</p>
         <p style="font-size:13px;color:#6B7A9E;margin:0;">
           Upload current &amp; proposed rate pages &nbsp;&middot;&nbsp; Detect cell-level changes &nbsp;&middot;&nbsp; Generate tracked Excel reports
+        </p>
+        """, unsafe_allow_html=True)
+elif active_tool == "pdf_converter":
+    st.markdown("""
+    <div class="nw-header">
+      <div class="nw-header-left">
+        <div class="nw-eagle">📄</div>
+        <div class="nw-brand">Nationwide <span>Insurance</span></div>
+        <div class="nw-sep"></div>
+        <div class="nw-pgname">📄 &nbsp;Excel to PDF &middot; Batch Converter</div>
+      </div>
+      <div class="nw-right">BA &nbsp;&middot;&nbsp; Analytics &nbsp;&middot;&nbsp; Internal Tool</div>
+    </div>
+    <div class="gold-line"></div>
+    """, unsafe_allow_html=True)
+    h1, _ = st.columns([3, 1])
+    with h1:
+        st.markdown("""
+        <p style="font-family:'Libre Baskerville',serif;font-size:25px;font-weight:700;
+                  color:#0D3F7A;margin:0 0 5px;">Convert Excel to PDF</p>
+        <p style="font-size:13px;color:#6B7A9E;margin:0;">
+          Pick any number of workbooks &nbsp;&middot;&nbsp; Printed exactly as Excel lays them out &nbsp;&middot;&nbsp; Compressed without losing quality
         </p>
         """, unsafe_allow_html=True)
 else:
@@ -975,7 +1024,7 @@ spacer(28)
 
 
 # ─── BUSINESS AUTO ────────────────────────────────────────────────────────────
-if active_tool == "comparator":
+if active_tool in _SERVICE_TOOLS:
     pass  # handled below after all helper functions are defined
 
 elif active_lob == "Business Auto":
@@ -3376,7 +3425,7 @@ elif active_lob == "Commercial Property":
 
 
 # ─── OTHER LOBs ───────────────────────────────────────────────────────────────
-elif active_tool != "comparator":
+elif active_tool not in _SERVICE_TOOLS:
     CS = {
         "General Liability": ("&#9878;",  "General Liability", 'Wire up your GL backend in the <code>elif active_lob == "General Liability"</code> block.'),
         "Property":          ("&#127968;", "Property",          'Wire up your Property backend in the <code>elif active_lob == "Property"</code> block.'),
@@ -5019,3 +5068,715 @@ if active_tool == "comparator":
 
         spacer(24)
         st.markdown('<div style="padding-top:14px;border-top:1px solid var(--border);"><p style="font-size:10px;color:#8892A4;letter-spacing:0.8px;text-transform:uppercase;text-align:center;margin:0;line-height:1.9;">Nationwide Insurance &nbsp;&middot;&nbsp; BA Analytics Division<br>Internal Use Only</p></div>', unsafe_allow_html=True)
+
+
+# ─── EXCEL TO PDF — helper functions ──────────────────────────────────────────
+# Converts any number of workbooks with the export the rate pages already use
+# (BA.BApagebreaks.export_to_pdf: Excel's own print engine, so every page break,
+# fit-to-page, print area, header and footer is honoured; the Index sheet is left
+# out; then the PDF is compressed (accessibility tag tree dropped, streams
+# recompressed): about 5x smaller with the same text and look).
+_PDF_EXTS           = (".xlsx", ".xlsm", ".xls")
+_PDF_DEST_SAME      = "Same folder as each Excel file"
+_PDF_DEST_CHOOSE    = "One folder I choose"
+_PDF_EXISTS_REPLACE = "Replace it"
+_PDF_EXISTS_KEEP    = "Keep both (add a number to the new one)"
+_PDF_EXISTS_SKIP    = "Skip that file"
+_PDF_CONVERT        = ("new", "replace")             # plan actions that make a PDF
+_PDF_BAD_NAME       = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_PDF_TK = ("import json, tkinter as tk; from tkinter import filedialog; "
+           "root = tk.Tk(); root.withdraw(); root.wm_attributes('-topmost', True); ")
+# Option widgets and their defaults. Streamlit drops a key-bound widget's value
+# once the widget is not drawn (another page, or a box only shown for one choice),
+# so _pdf_keep_all mirrors them into plain keys and puts them back.
+_PDF_KEEP = {
+    "pdf_recursive": False, "pdf_dest_mode": _PDF_DEST_SAME, "pdf_out_dir": "",
+    "pdf_use_sub": False, "pdf_sub_name": "PDFs", "pdf_exists": _PDF_EXISTS_REPLACE,
+    "pdf_max_mb": None, "pdf_exclude": "",
+}
+
+def _pdf_keep_all(save=False, force=()):
+    """save=True: remember every option. Otherwise put back the ones that are missing, and
+    those in `force` (widgets not drawn on the last run: Streamlit can keep such a key but
+    reset its value, so it is always put back)."""
+    for key, default in _PDF_KEEP.items():
+        if save:
+            st.session_state["_keep_" + key] = st.session_state.get(key, default)
+        elif key in force or key not in st.session_state:
+            st.session_state[key] = st.session_state.get("_keep_" + key, default)
+
+def _pdf_dialog(code: str) -> str:
+    """Run a tkinter dialog in its own process and return what it printed (tkinter in
+    the Streamlit thread crashes the server on Windows, see browse_folder)."""
+    try:
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=900)
+        return res.stdout.strip()
+    except Exception:
+        return ""
+
+def _pdf_pick_files(initialdir="") -> List[str]:
+    """Windows file picker, several files at once. Full paths; [] if cancelled."""
+    out = _pdf_dialog(_PDF_TK + "p = filedialog.askopenfilenames(title='Select the Excel files to convert to PDF', "
+                      f"initialdir={initialdir or ''!r}, "
+                      "filetypes=[('Excel workbooks', '*.xlsx *.xlsm *.xls'), ('All files', '*.*')]); "
+                      "print(json.dumps(list(p)), end='')")
+    try: return [str(p) for p in json.loads(out)] if out else []
+    except Exception: return []
+
+def _pdf_pick_folder(title, initialdir="") -> Optional[str]:
+    """Windows folder picker. Full path; None if cancelled."""
+    out = _pdf_dialog(_PDF_TK + f"print(json.dumps(filedialog.askdirectory(title={title!r}, "
+                      f"initialdir={initialdir or ''!r}) or ''), end='')")
+    try: return (json.loads(out) or None) if out else None
+    except Exception: return None
+
+def _pdf_is_excel(path) -> bool:
+    name = os.path.basename(path)
+    return name.lower().endswith(_PDF_EXTS) and not name.startswith("~$")   # ~$ = Excel's lock file
+
+def _pdf_scan_folder(folder, recursive) -> List[str]:
+    """The Excel workbooks in a folder (and its subfolders), sorted by name."""
+    if not recursive:
+        return [os.path.join(folder, n) for n in sorted(os.listdir(folder), key=str.lower)
+                if _pdf_is_excel(n) and os.path.isfile(os.path.join(folder, n))]
+    found = []
+    for root, dirs, names in os.walk(folder):
+        dirs.sort(key=str.lower)
+        found += [os.path.join(root, n) for n in sorted(names, key=str.lower) if _pdf_is_excel(n)]
+    return found
+
+def _pdf_add_paths(paths, recursive=False):
+    """Add Excel files, and the Excel files in any folders, to the list (never twice),
+    and leave a one-line notice of what happened."""
+    files = st.session_state.pdf_files
+    have = {os.path.normcase(f["path"]) for f in files}
+    added = dup = 0
+    not_excel: List[str] = []; missing: List[str] = []; empty: List[str] = []
+    for raw in paths:
+        p = str(raw).strip().strip('"').strip("'").strip()
+        if not p: continue
+        p = os.path.abspath(os.path.expandvars(p))
+        if os.path.isdir(p):
+            try: found = _pdf_scan_folder(p, recursive)
+            except OSError: missing.append(p); continue
+            if not found: empty.append(p)
+        elif os.path.isfile(p):
+            if not _pdf_is_excel(p): not_excel.append(os.path.basename(p)); continue
+            found = [p]
+        else:
+            missing.append(p); continue
+        for f in found:
+            key = os.path.normcase(os.path.abspath(f))
+            if key in have: dup += 1; continue
+            have.add(key); files.append({"path": os.path.abspath(f), "include": True}); added += 1
+    if added: st.session_state.pdf_last_dir = os.path.dirname(files[-1]["path"])
+    st.session_state.pdf_tbl_ver += 1
+    msg = []
+    if added: msg.append(f"Added {_cmp_plural(added, 'Excel file')}.")
+    if dup: msg.append(f"{_cmp_plural(dup, 'file')} {'was' if dup == 1 else 'were'} already in the list.")
+    if not_excel:
+        msg.append("Not an Excel workbook (.xlsx, .xlsm, .xls), so not added: "
+                   + ", ".join(not_excel[:5]) + (" …" if len(not_excel) > 5 else "") + ".")
+    if empty:
+        msg.append("No Excel files in " + ", ".join(empty[:3]) + (" …" if len(empty) > 3 else "")
+                   + ("." if recursive else " (tick Include subfolders to look inside its subfolders)."))
+    if missing: msg.append("Not found: " + ", ".join(missing[:3]) + (" …" if len(missing) > 3 else "") + ".")
+    if msg:
+        problem = bool(not_excel or empty or missing)
+        kind = ("success" if not problem else "info") if added else ("warning" if problem else "info")
+        st.session_state.pdf_notice = (kind, " ".join(msg))
+
+# Button actions run as on_click callbacks, before the page is drawn: a st.rerun() part
+# way down the page would end the run before the option widgets below are drawn, and
+# Streamlit then resets them.
+def _pdf_table_edited(key):
+    """A Convert box was ticked or unticked in the file table."""
+    edits = (st.session_state.get(key) or {}).get("edited_rows") or {}
+    files = st.session_state.pdf_files
+    for i, change in edits.items():
+        i = int(i)
+        if "Convert" in change and 0 <= i < len(files):
+            files[i]["include"] = bool(change["Convert"])
+    st.session_state.pdf_tbl_ver += 1        # redraw the table from the list
+
+def _pdf_cb_add_files():
+    picked = _pdf_pick_files(st.session_state.pdf_last_dir)
+    if picked: _pdf_add_paths(picked)
+
+def _pdf_cb_add_folder():
+    folder = _pdf_pick_folder("Select a folder of Excel files", st.session_state.pdf_last_dir)
+    if folder:
+        _pdf_add_paths([folder], st.session_state.get("pdf_recursive", False))
+        st.session_state.pdf_last_dir = folder
+
+def _pdf_cb_paste():
+    lines = [l for l in (st.session_state.get("pdf_paste") or "").splitlines() if l.strip()]
+    if lines:
+        _pdf_add_paths(lines, st.session_state.get("pdf_recursive", False))
+        st.session_state.pdf_paste = ""
+
+def _pdf_cb_tick(include):
+    for f in st.session_state.pdf_files: f["include"] = include
+    st.session_state.pdf_tbl_ver += 1
+
+def _pdf_cb_remove_unticked():
+    st.session_state.pdf_files = [f for f in st.session_state.pdf_files if f["include"]]
+    st.session_state.pdf_tbl_ver += 1
+
+def _pdf_cb_clear():
+    st.session_state.pdf_files = []
+    st.session_state.pdf_tbl_ver += 1
+
+def _pdf_cb_browse_out():
+    start = (st.session_state.get("pdf_out_dir") or "").strip().strip('"') or st.session_state.pdf_last_dir
+    picked = _pdf_pick_folder("Select where to save the PDFs", start)
+    if picked: st.session_state.pdf_out_dir = os.path.normpath(picked)
+
+def _pdf_cb_go():
+    st.session_state.pdf_job = {"opts": _pdf_opts(), "started": False, "interrupted": False,
+                                "finished": False, "total": 0, "secs": 0.0}
+    st.session_state.pdf_results = None
+    st.session_state.pdf_step = "processing"
+
+def _pdf_opts() -> dict:
+    ss = st.session_state
+    out = (ss.get("pdf_out_dir") or "").strip().strip('"').strip("'").strip()
+    max_mb = ss.get("pdf_max_mb")
+    return {
+        "dest_mode": ss.get("pdf_dest_mode") or _PDF_DEST_SAME,
+        "out_dir":   os.path.normpath(os.path.expandvars(out)) if out else "",
+        "use_sub":   bool(ss.get("pdf_use_sub")),
+        "sub_name":  (ss.get("pdf_sub_name") or "").strip(),
+        "exists":    ss.get("pdf_exists") or _PDF_EXISTS_REPLACE,
+        "max_mb":    float(max_mb) if max_mb else None,
+        "exclude":   [s.strip() for s in re.split(r"[,;\n]", ss.get("pdf_exclude") or "") if s.strip()],
+    }
+
+def _pdf_sub_problem(name) -> Optional[str]:
+    if not name: return "Enter a name for the subfolder, or untick **Save into a subfolder**."
+    if _PDF_BAD_NAME.search(name) or name in (".", "..") or name.endswith("."):
+        return 'The subfolder name can\'t contain \\ / : * ? " < > | or end with a dot.'
+    return None
+
+def _pdf_dest_dir(src, opts) -> Optional[str]:
+    """The folder a workbook's PDF is saved in; None while no usable save folder is set."""
+    if opts["dest_mode"] == _PDF_DEST_SAME: base = os.path.dirname(src)
+    elif opts["out_dir"] and os.path.isabs(opts["out_dir"]): base = opts["out_dir"]
+    else: return None
+    if opts["use_sub"] and not _pdf_sub_problem(opts["sub_name"]):
+        return os.path.join(base, opts["sub_name"])
+    return base
+
+def _pdf_has_pdf(dest_dir, stem) -> bool:
+    """A PDF of that name is already there (whole, or split into _part1, _part2, …)."""
+    return (os.path.exists(os.path.join(dest_dir, stem + ".pdf"))
+            or os.path.exists(os.path.join(dest_dir, stem + "_part1.pdf")))
+
+def _pdf_plan(files, opts) -> List[dict]:
+    """What happens to each file of the list; the same decision for the preview table and
+    for the conversion. action: new | replace | skip | unticked | missing | no_dest.
+    The PDF is named after the workbook; a clash with another file of the list, or with
+    a PDF already there when "Keep both" is chosen, gets " (1)", " (2)", … added."""
+    plan: List[dict] = []; taken: Set[str] = set()
+    for f in files:
+        src = f["path"]
+        row = {"src": src, "dest_dir": None, "stem": None, "action": "", "note": ""}
+        plan.append(row)
+        if not f["include"]:
+            row.update(action="unticked", note="Not converted (unticked)"); continue
+        if not os.path.isfile(src):
+            row.update(action="missing", note="Excel file not found: moved, renamed or deleted?"); continue
+        dest = _pdf_dest_dir(src, opts)
+        if dest is None:
+            row.update(action="no_dest", note="Choose the save folder in step 2"); continue
+        stem = os.path.splitext(os.path.basename(src))[0]
+        def _free(s, _dest=dest): return os.path.normcase(os.path.join(_dest, s)) not in taken
+        on_disk = _pdf_has_pdf(dest, stem)
+        if _free(stem) and not on_disk:
+            action, note = "new", ""
+        elif _free(stem) and opts["exists"] == _PDF_EXISTS_REPLACE:
+            action, note = "replace", "Replaces the PDF already there"
+        elif _free(stem) and opts["exists"] == _PDF_EXISTS_SKIP:
+            action, note = "skip", "Skipped: a PDF with this name is already there"
+        else:
+            why = ("A PDF with this name is already there (kept)" if _free(stem)
+                   else "Another file in the list has the same name")
+            n = 1
+            while not _free(f"{stem} ({n})") or _pdf_has_pdf(dest, f"{stem} ({n})"): n += 1
+            stem = f"{stem} ({n})"
+            action, note = "new", f"{why}, so saved as {stem}.pdf"
+        if action != "skip": taken.add(os.path.normcase(os.path.join(dest, stem)))
+        row.update(dest_dir=dest, stem=stem, action=action, note=note)
+    return plan
+
+def _pdf_problems(plan, opts) -> List[str]:
+    """Why Convert can't run yet (empty = ready)."""
+    probs: List[str] = []
+    if opts["dest_mode"] == _PDF_DEST_CHOOSE:
+        if not opts["out_dir"]:
+            probs.append("Choose the folder to save the PDFs in (step 2).")
+        elif not os.path.isabs(opts["out_dir"]):
+            probs.append("Enter the full path of the save folder (step 2), for example C:\\Rate Pages\\PDFs.")
+    if opts["use_sub"]:
+        p = _pdf_sub_problem(opts["sub_name"])
+        if p: probs.append(p)
+    if not probs and not any(r["action"] in _PDF_CONVERT for r in plan):
+        if not plan: probs.append("Add the Excel files to convert (step 1).")
+        elif all(r["action"] == "unticked" for r in plan): probs.append("Tick at least one Excel file to convert (step 1).")
+        else: probs.append("None of the ticked files can be converted: see the Note column in step 1.")
+    return probs
+
+def _pdf_missing_libs() -> Dict[str, bool]:
+    import importlib.util
+    out = {}
+    for mod in ("win32com", "pikepdf"):
+        try: out[mod] = importlib.util.find_spec(mod) is None
+        except Exception: out[mod] = True
+    return out
+
+def _pdf_excel_running() -> bool:
+    """Has the user an Excel open? Converting closes every Excel (export_to_pdf starts with
+    a clean slate). An Excel started by automation (this app's own, still closing down
+    after a conversion, or an orphan) has -Embedding on its command line and holds none
+    of the user's work, so it doesn't count. If the command lines can't be read, any
+    Excel counts (the safe side)."""
+    try:
+        import pythoncom, win32com.client
+        pythoncom.CoInitialize()
+        try:
+            procs = win32com.client.GetObject("winmgmts:").ExecQuery(
+                "SELECT CommandLine FROM Win32_Process WHERE Name = 'EXCEL.EXE'")
+            return any("-embedding" not in (p.CommandLine or "").lower() for p in procs)
+        finally:
+            pythoncom.CoUninitialize()
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq EXCEL.EXE", "/NH"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return "excel.exe" in res.stdout.lower()
+    except Exception:
+        return False
+
+def _pdf_put(tmp_pdf, dest):
+    """Copy a finished PDF into place. A PDF already there is replaced only once the new
+    one is complete, so a failed or interrupted conversion never loses the old PDF."""
+    partial = dest + ".partial"
+    shutil.copyfile(tmp_pdf, partial)
+    try:
+        os.replace(partial, dest)
+    except BaseException:
+        try: os.remove(partial)
+        except OSError: pass
+        raise
+
+def _pdf_convert_one(src, dest_dir, stem, opts, progress) -> List[str]:
+    """Make one workbook's PDF in a temp folder with the rate pages' own export, split it
+    if asked, then put it in dest_dir. Returns the PDFs saved (several when split)."""
+    from BA.BApagebreaks import export_to_pdf, split_pdf_by_size
+    tmp_dir = tempfile.mkdtemp(prefix="xl2pdf_")
+    try:
+        tmp_pdf = os.path.join(tmp_dir, stem + ".pdf")
+        exclude = opts["exclude"] or None
+        export_to_pdf(src, tmp_pdf, progress_callback=progress, exclude_sheets=exclude)
+        if not (os.path.exists(tmp_pdf) and os.path.getsize(tmp_pdf) > 0):
+            raise RuntimeError("Excel did not produce a PDF.")
+        parts = [tmp_pdf]
+        if opts["max_mb"]:
+            parts = split_pdf_by_size(tmp_pdf, opts["max_mb"], xlsx_path=src,
+                                      exclude_sheets=exclude, progress_callback=progress)
+        progress("Saving the PDF…")
+        os.makedirs(dest_dir, exist_ok=True)
+        saved = []
+        for part in parts:
+            dest = os.path.join(dest_dir, os.path.basename(part))
+            _pdf_put(part, dest); saved.append(dest)
+        return saved
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def _pdf_leftovers(dest_dir, stem, saved) -> List[str]:
+    """Older PDFs of the same workbook still in the folder, e.g. X.pdf after the new PDF
+    was split into X_part1.pdf + X_part2.pdf. Reported, never deleted."""
+    mine = {os.path.normcase(p) for p in saved}
+    pat = re.compile(re.escape(stem) + r"(?:_part\d+)?\.pdf", re.IGNORECASE)
+    try: names = os.listdir(dest_dir)
+    except OSError: return []
+    return sorted(n for n in names if pat.fullmatch(n) and os.path.normcase(os.path.join(dest_dir, n)) not in mine)
+
+def _pdf_error_text(exc) -> str:
+    """A failure in words the user can act on, with the technical message after it."""
+    msg = str(exc).strip() or type(exc).__name__
+    low = msg.lower()
+    if isinstance(exc, PermissionError) or "open in another program" in low or "permission denied" in low:
+        return ("Could not save the PDF: close it if it is open (for example in Adobe Acrobat) and check "
+                f"you can save to that folder. ({msg})")
+    if isinstance(exc, FileNotFoundError):
+        return f"File not found: it may have been moved or renamed. ({msg})"
+    if "com_error" in type(exc).__name__.lower() or type(exc).__module__.startswith("pywintypes"):
+        return f"Excel could not open or print this workbook: check it opens normally in Excel. ({msg})"
+    return msg
+
+def _pdf_size(n) -> str:
+    if n is None: return "—"
+    return f"{n / 1e6:,.1f} MB" if n >= 100_000 else f"{max(n / 1e3, 1):,.0f} KB"
+
+def _pdf_secs(s) -> str:
+    s = int(round(s or 0))
+    return f"{s // 60}m {s % 60:02d}s" if s >= 60 else f"{s}s"
+
+def _pdf_open(path):
+    try: os.startfile(path)
+    except Exception as exc: st.warning(f"Could not open {path}: {exc}")
+
+
+# ─── EXCEL TO PDF — UI ────────────────────────────────────────────────────────
+if active_tool == "pdf_converter":
+    # Coming from another page: every option widget is new, put all values back. On the
+    # page: only the save-folder box can have been hidden (shown for "One folder I choose").
+    if not st.session_state.get("_pdf_on_page"):
+        _pdf_keep_all(force=set(_PDF_KEEP))
+    else:
+        _pdf_keep_all(force=() if st.session_state.get("_pdf_out_dir_drawn") else ("pdf_out_dir",))
+    st.session_state._pdf_on_page = True
+
+    _job = st.session_state.pdf_job
+    if st.session_state.pdf_step == "processing" and (_job is None or _job.get("started")):
+        # the page was left or reloaded while converting: never start the same run twice
+        st.session_state.pdf_step = "idle"
+        if _job is not None: _job["interrupted"] = True
+    busy  = st.session_state.pdf_step == "processing"
+    files = st.session_state.pdf_files
+    libs_missing = _pdf_missing_libs()
+
+    # ── 1 · Excel files ───────────────────────────────────────────────────────
+    spacer(8)
+    st.markdown('<div class="sec-label">&#128196; &nbsp;1 &middot; Excel Files to Convert</div>', unsafe_allow_html=True)
+    a1, a2, a3 = st.columns([1, 1, 1.3])
+    with a1:
+        st.button("➕  Add Excel Files…", key="pdf_add_files_btn", use_container_width=True, disabled=busy,
+                  on_click=_pdf_cb_add_files,
+                  help="Opens a Windows file picker. Select one file or many: Ctrl+click, Shift+click, "
+                       "or Ctrl+A for every file in the folder. Click again to add files from another folder.")
+    with a2:
+        st.button("📁  Add a Folder…", key="pdf_add_folder_btn", use_container_width=True, disabled=busy,
+                  on_click=_pdf_cb_add_folder,
+                  help="Adds every Excel workbook (.xlsx, .xlsm, .xls) in the folder you pick.")
+    with a3:
+        st.checkbox("Include subfolders when adding a folder", key="pdf_recursive", disabled=busy)
+
+    with st.expander("Or paste file / folder paths"):
+        st.text_area("pdf_paste_box", key="pdf_paste", height=96, label_visibility="collapsed", disabled=busy,
+                     placeholder="One path per line, for example\nC:\\Rate Pages\\TX BA Rate Pages.xlsx\n"
+                                 "C:\\Rate Pages\\2026 Filing        (a folder adds every Excel file in it)")
+        st.markdown('<p class="f-hint">Tip: in File Explorer, select the files, right-click and choose '
+                    '<b>Copy as path</b>, then paste here.</p>', unsafe_allow_html=True)
+        st.button("Add These Paths", key="pdf_paste_btn", disabled=busy, on_click=_pdf_cb_paste)
+
+    _note = st.session_state.pdf_notice
+    st.session_state.pdf_notice = None
+    if _note: getattr(st, _note[0])(_note[1])
+
+    opts = _pdf_opts()
+    plan = _pdf_plan(files, opts)
+    n_conv    = sum(r["action"] in _PDF_CONVERT for r in plan)
+    n_replace = sum(r["action"] == "replace" for r in plan)
+    n_skip    = sum(r["action"] == "skip" for r in plan)
+    n_missing = sum(r["action"] == "missing" for r in plan)
+    n_untick  = sum(r["action"] == "unticked" for r in plan)
+
+    if not files:
+        spacer(4)
+        st.markdown("""
+        <div class="cmp-info-box">
+          <strong>How to use</strong>
+          <ol>
+            <li>Click <strong>➕ Add Excel Files…</strong> and select the workbooks: as many as you like, and
+                click it again to add files from another folder. Or add a whole folder.</li>
+            <li>Choose where to save the PDFs: next to each Excel file, or all in one folder you choose.</li>
+            <li>Check the options, then click <strong>📄 Convert</strong>.</li>
+          </ol>
+          Each workbook is printed by Excel exactly as its page setup says (page breaks, fit to page,
+          print areas, headers and footers) with the <strong>Index</strong> sheet left out, as in the rate-page
+          PDFs, then compressed without losing quality. Your Excel files are only read, never changed.
+        </div>""", unsafe_allow_html=True)
+    else:
+        def _saved_to(src_dir, dest_dir):
+            """Next to the Excel file: say so rather than repeat the long path."""
+            rel = os.path.relpath(dest_dir, src_dir) if os.path.splitdrive(dest_dir)[0].lower() == \
+                  os.path.splitdrive(src_dir)[0].lower() else ".."
+            if rel == ".": return "Same folder"
+            if not rel.startswith(".."): return "Same folder › " + rel
+            return dest_dir
+        _rows = []
+        for f, r in zip(files, plan):
+            try: _sz = os.path.getsize(f["path"])
+            except OSError: _sz = None
+            _conv = r["action"] in _PDF_CONVERT
+            _rows.append({
+                "Convert":    bool(f["include"]),
+                "Excel File": os.path.basename(f["path"]),
+                "Size":       _pdf_size(_sz),
+                "Located In": os.path.dirname(f["path"]),
+                "PDF Name":   f"{r['stem']}.pdf" if _conv else "—",
+                "Saved To":   _saved_to(os.path.dirname(f["path"]), r["dest_dir"]) if _conv else "—",
+                "Note":       r["note"],
+            })
+        _tkey = f"pdf_tbl_{st.session_state.pdf_tbl_ver}"
+        st.data_editor(
+            pd.DataFrame(_rows), key=_tkey, on_change=_pdf_table_edited, args=(_tkey,),
+            hide_index=True, use_container_width=True, num_rows="fixed",
+            height=min(38 + 35 * len(_rows), 456),
+            disabled=True if busy else [c for c in _rows[0] if c != "Convert"],
+            column_config={
+                "Convert":    st.column_config.CheckboxColumn("Convert",
+                                                              help="Untick a file to leave it out of this run."),
+                "Excel File": st.column_config.TextColumn("Excel File", width="medium"),
+                "Size":       st.column_config.TextColumn("Size", width="small"),
+                "Located In": st.column_config.TextColumn("Located In", width="medium"),
+                "PDF Name":   st.column_config.TextColumn("PDF Name", width="medium"),
+                "Saved To":   st.column_config.TextColumn("Saved To", width="medium"),
+                "Note":       st.column_config.TextColumn("Note", width="large"),
+            },
+        )
+        _bits = [f"<strong>{_cmp_plural(len(files), 'file')}</strong> in the list",
+                 f"<strong>{n_conv:,}</strong> to convert"]
+        if n_replace: _bits.append(f"{n_replace:,} replace{'s' if n_replace == 1 else ''} a PDF already there")
+        if n_skip:    _bits.append(f"{n_skip:,} skipped (PDF already there)")
+        if n_missing: _bits.append(f"{n_missing:,} not found")
+        if n_untick:  _bits.append(f"{n_untick:,} unticked")
+        st.markdown(f'<p style="font-size:12.5px;color:var(--text);margin:4px 0 8px;">{" &middot; ".join(_bits)}</p>',
+                    unsafe_allow_html=True)
+        b1, b2, b3, b4, _ = st.columns([1, 1, 1.2, 1, 1.4])
+        with b1:
+            st.button("☑  Tick All", key="pdf_tick_all_btn", use_container_width=True, disabled=busy,
+                      on_click=_pdf_cb_tick, args=(True,))
+        with b2:
+            st.button("☐  Untick All", key="pdf_untick_all_btn", use_container_width=True, disabled=busy,
+                      on_click=_pdf_cb_tick, args=(False,))
+        with b3:
+            st.button("✂  Remove Unticked", key="pdf_remove_btn", use_container_width=True,
+                      disabled=busy or not n_untick, on_click=_pdf_cb_remove_unticked)
+        with b4:
+            st.button("🗑  Clear List", key="pdf_clear_btn", use_container_width=True, disabled=busy,
+                      on_click=_pdf_cb_clear)
+
+    # ── 2 · Where to save ─────────────────────────────────────────────────────
+    spacer(12)
+    st.markdown('<div class="sec-label">&#128193; &nbsp;2 &middot; Where to Save the PDFs</div>', unsafe_allow_html=True)
+    st.radio("pdf_dest_pick", options=[_PDF_DEST_SAME, _PDF_DEST_CHOOSE], key="pdf_dest_mode",
+             horizontal=True, label_visibility="collapsed", disabled=busy)
+    st.session_state._pdf_out_dir_drawn = st.session_state.pdf_dest_mode == _PDF_DEST_CHOOSE
+    if st.session_state.pdf_dest_mode == _PDF_DEST_CHOOSE:
+        p1, p2 = st.columns([4, 1])
+        with p1:
+            st.text_input("pdf_out_dir_box", key="pdf_out_dir", label_visibility="collapsed", disabled=busy,
+                          placeholder="Paste a folder path or click Browse")
+        with p2:
+            st.button("Browse", key="pdf_browse_out_btn", use_container_width=True, disabled=busy,
+                      on_click=_pdf_cb_browse_out)
+        _out = opts["out_dir"]
+        if not _out:
+            st.markdown('<p class="f-hint">No folder chosen yet: paste a path or click <b>Browse</b>.</p>', unsafe_allow_html=True)
+        elif not os.path.isabs(_out):
+            st.markdown('<p class="f-hint">&#9888; Enter the full folder path, for example <code>C:\\Rate Pages\\PDFs</code>.</p>', unsafe_allow_html=True)
+        elif os.path.isdir(_out):
+            st.markdown(f'<p class="f-ok">&#10003; &nbsp;Every PDF will be saved in <code>{_cmp_esc(_out)}</code></p>', unsafe_allow_html=True)
+        else:
+            st.markdown(f'<p class="f-hint">&#9888; <code>{_cmp_esc(_out)}</code> doesn\'t exist yet: it will be created when you convert.</p>', unsafe_allow_html=True)
+    else:
+        st.markdown('<p class="f-hint">Each PDF is saved next to its Excel file with the same name, for example '
+                    '<code>TX BA Rate Pages.xlsx</code> &rarr; <code>TX BA Rate Pages.pdf</code>.</p>', unsafe_allow_html=True)
+    spacer(4)
+    s1, s2, _ = st.columns([1.1, 1.2, 2])
+    with s1:
+        st.checkbox("Save into a subfolder named", key="pdf_use_sub", disabled=busy,
+                    help="For example a PDFs folder next to each Excel file (or inside the folder you chose). "
+                         "It is created if it doesn't exist.")
+    with s2:
+        st.text_input("pdf_sub_box", key="pdf_sub_name", label_visibility="collapsed", placeholder="PDFs",
+                      disabled=busy or not st.session_state.pdf_use_sub)
+
+    # ── 3 · Options ───────────────────────────────────────────────────────────
+    spacer(12)
+    st.markdown('<div class="sec-label">&#9881; &nbsp;3 &middot; Options</div>', unsafe_allow_html=True)
+    o1, o2 = st.columns(2, gap="large")
+    with o1:
+        st.markdown('<p class="f-label">If a PDF with the same name is already there</p>', unsafe_allow_html=True)
+        st.radio("pdf_exists_pick", options=[_PDF_EXISTS_REPLACE, _PDF_EXISTS_KEEP, _PDF_EXISTS_SKIP],
+                 key="pdf_exists", label_visibility="collapsed", disabled=busy)
+        st.markdown('<p class="f-hint">The old PDF is replaced only once the new one is ready, so a failed '
+                    'conversion never loses it.</p>', unsafe_allow_html=True)
+    with o2:
+        st.markdown('<p class="f-label">Max PDF size (MB, optional)</p>', unsafe_allow_html=True)
+        st.number_input("pdf_max_mb_box", key="pdf_max_mb", min_value=0.1, step=1.0, value=None,
+                        placeholder="No limit: one PDF per workbook", label_visibility="collapsed",
+                        disabled=busy or libs_missing["pikepdf"])
+        st.markdown('<p class="f-hint">Leave blank for one PDF per workbook. A PDF larger than this is split into '
+                    '"_part1", "_part2", … each under the limit; a sheet\'s pages stay together whenever they fit.</p>',
+                    unsafe_allow_html=True)
+    with st.expander("More options"):
+        st.markdown('<p class="f-label">Leave out these sheets (optional)</p>', unsafe_allow_html=True)
+        st.text_input("pdf_exclude_box", key="pdf_exclude", label_visibility="collapsed", disabled=busy,
+                      placeholder="Sheet names separated by commas, for example TRDEF")
+        st.markdown('<p class="f-hint">The <b>Index</b> sheet is always left out, as in the rate-page PDFs. '
+                    'A name a workbook doesn\'t have is simply ignored.</p>', unsafe_allow_html=True)
+
+    # ── 4 · Convert ───────────────────────────────────────────────────────────
+    spacer(12)
+    st.markdown('<div class="sec-label">&#128424; &nbsp;4 &middot; Convert</div>', unsafe_allow_html=True)
+    problems = _pdf_problems(plan, opts)
+    if libs_missing["win32com"]:
+        problems.insert(0, "Converting needs Microsoft Excel and the pywin32 package on this computer (pip install pywin32).")
+    if libs_missing["pikepdf"]:
+        st.info("pikepdf isn't installed, so the PDFs are saved uncompressed (about 5x larger) and can't be split. "
+                "Run `pip install pikepdf` to compress them.", icon="ℹ️")
+    excel_open = (not busy and not problems and n_conv > 0 and _pdf_excel_running())
+    ok_close = True
+    if excel_open:
+        st.warning("**Excel is open on this computer.** Converting uses Excel and closes every Excel window "
+                   "**without saving**. Save your work first.", icon="⚠️")
+        ok_close = st.checkbox("I've saved my work, it's OK to close Excel",
+                               key=f"pdf_excel_ok_{st.session_state.pdf_run_no}")
+    g1, g2 = st.columns([2, 1])
+    with g1:
+        if n_conv and not problems:
+            if opts["dest_mode"] == _PDF_DEST_SAME: _where = "next to each Excel file"
+            else: _where = f"in <code>{_cmp_esc(opts['out_dir'])}</code>"
+            if opts["use_sub"]: _where += f", in a <b>{_cmp_esc(opts['sub_name'])}</b> subfolder"
+            _extra = []
+            if n_replace: _extra.append(f"{n_replace:,} replace{'s' if n_replace == 1 else ''} a PDF already there")
+            if n_skip:    _extra.append(f"{n_skip:,} skipped")
+            if opts["max_mb"]: _extra.append(f"split if over {opts['max_mb']:g} MB")
+            if opts["exclude"]: _extra.append("also leaving out " + ", ".join(_cmp_esc(s) for s in opts["exclude"]))
+            st.markdown(f'<p style="font-size:13px;color:var(--text);margin:8px 0 0;line-height:1.6;">'
+                        f'<b>{_cmp_plural(n_conv, "PDF")}</b> will be saved {_where}.'
+                        + (f'<br><span style="color:var(--muted);font-size:12px;">{" &middot; ".join(_extra)}</span>' if _extra else "")
+                        + '</p>', unsafe_allow_html=True)
+        for _p in problems:
+            st.markdown(f'<p class="f-hint" style="font-size:12px;">&#9432; &nbsp;{_p}</p>', unsafe_allow_html=True)
+    with g2:
+        _label = ("⏳  Converting…" if busy else
+                  f"📄  Convert {n_conv} Workbook{'s' if n_conv != 1 else ''} to PDF" if n_conv else "📄  Convert to PDF")
+        st.button(_label, key="pdf_go_btn", type="primary", use_container_width=True,
+                  disabled=busy or bool(problems) or not ok_close, on_click=_pdf_cb_go)
+        st.markdown('<p class="f-hint" style="text-align:center;">Uses Microsoft Excel &middot; open Excel windows '
+                    'are closed while converting</p>', unsafe_allow_html=True)
+
+    # ── Converting ────────────────────────────────────────────────────────────
+    if busy:
+        _job = st.session_state.pdf_job
+        _job["started"] = True                      # a reload from here on is an interruption
+        _jopts = _job["opts"]
+        _jplan = _pdf_plan(st.session_state.pdf_files, _jopts)
+        _results: List[dict] = []
+        st.session_state.pdf_results = _results     # filled as it goes: kept if interrupted
+        _todo = sum(r["action"] in _PDF_CONVERT for r in _jplan)
+        _job["total"] = _todo
+        spacer(6)
+        _prog = st.progress(0.0, text="Starting…")
+        _loader = st.empty()
+        _log = st.container()
+        _t_all = time.perf_counter(); _k = 0
+        for r in _jplan:
+            _name = os.path.basename(r["src"])
+            _base = {"src": r["src"], "name": _name, "dest_dir": r["dest_dir"], "action": r["action"],
+                     "pdfs": [], "bytes": 0, "secs": 0.0, "note": r["note"], "leftovers": [], "error": ""}
+            if r["action"] == "skip":
+                _results.append({**_base, "status": "skipped"}); continue
+            if r["action"] == "missing":
+                _results.append({**_base, "status": "error",
+                                 "error": "Excel file not found: it was moved, renamed or deleted."}); continue
+            if r["action"] not in _PDF_CONVERT: continue
+            _k += 1
+            _prog.progress((_k - 1) / max(_todo, 1), text=f"Converting {_k} of {_todo}: {_name}")
+            def _cb(msg, _i=_k, _nm=_name):
+                _loader.markdown(f'<div class="inline-loader"><div class="spin-ring"></div><div>'
+                                 f'<div class="loader-label">[{_i}/{_todo}] &nbsp;{_cmp_esc(_nm)}</div>'
+                                 f'<div class="loader-sub">{_cmp_esc(str(msg))}</div></div></div>', unsafe_allow_html=True)
+            _cb("Starting…")
+            _t0 = time.perf_counter()
+            try:
+                _saved = _pdf_convert_one(r["src"], r["dest_dir"], r["stem"], _jopts, _cb)
+                _res = {**_base, "status": "ok", "pdfs": _saved, "secs": time.perf_counter() - _t0,
+                        "bytes": sum(os.path.getsize(p) for p in _saved)}
+                if r["action"] == "replace": _res["leftovers"] = _pdf_leftovers(r["dest_dir"], r["stem"], _saved)
+                _log.markdown(f"✅ &nbsp;**{_cmp_esc(_name)}** &rarr; {', '.join(_cmp_esc(os.path.basename(p)) for p in _saved)} "
+                              f"&nbsp;·&nbsp; {_pdf_size(_res['bytes'])} &nbsp;·&nbsp; {_pdf_secs(_res['secs'])}")
+            except Exception as exc:
+                import traceback; traceback.print_exc()
+                _res = {**_base, "status": "error", "error": _pdf_error_text(exc), "secs": time.perf_counter() - _t0}
+                _log.markdown(f"❌ &nbsp;**{_cmp_esc(_name)}**: {_cmp_esc(_res['error'])}")
+            _results.append(_res)
+        _prog.progress(1.0, text="Done")
+        _job["secs"] = time.perf_counter() - _t_all
+        _job["finished"] = True
+        st.session_state.pdf_step = "idle"
+        st.session_state.pdf_run_no += 1
+        _pdf_keep_all(save=True)
+        st.rerun()
+
+    # ── Results of the last run ───────────────────────────────────────────────
+    _res_all = st.session_state.pdf_results
+    if _res_all is not None and not busy:
+        _job = st.session_state.pdf_job or {}
+        _ok   = [r for r in _res_all if r["status"] == "ok"]
+        _skip = [r for r in _res_all if r["status"] == "skipped"]
+        _bad  = [r for r in _res_all if r["status"] == "error"]
+        _n_pdfs = sum(len(r["pdfs"]) for r in _ok)
+        spacer(14)
+        st.markdown('<div class="sec-label">&#9989; &nbsp;Results</div>', unsafe_allow_html=True)
+        if _job.get("interrupted"):
+            st.warning(f"The conversion was interrupted (the page was left or reloaded while it ran): "
+                       f"{len(_ok)} of {_job.get('total', '?')} workbooks were converted. Click **Convert** again "
+                       "for the rest; choose **Skip that file** to leave the finished ones alone.", icon="⚠️")
+        elif not _bad and _ok:
+            st.success(f"Done: {_cmp_plural(len(_ok), 'workbook')} converted in {_pdf_secs(_job.get('secs'))}.", icon="✅")
+        st.markdown(f"""
+        <div class="cmp-metric-grid">
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:#10b981">{len(_ok)}</div><div class="cmp-metric-label">Workbooks Converted</div></div>
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--nw-deep)">{_n_pdfs}</div><div class="cmp-metric-label">PDF Files Saved</div></div>
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--muted)">{len(_skip)}</div><div class="cmp-metric-label">Skipped</div></div>
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:#ef4444">{len(_bad)}</div><div class="cmp-metric-label">Failed</div></div>
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--nw-blue)">{_pdf_size(sum(r['bytes'] for r in _ok)) if _ok else "—"}</div><div class="cmp-metric-label">Total PDF Size</div></div>
+          <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--gold)">{_pdf_secs(_job.get('secs'))}</div><div class="cmp-metric-label">Time</div></div>
+        </div>""", unsafe_allow_html=True)
+        _tbl = []
+        for r in _res_all:
+            if r["status"] == "ok":
+                _what = "✅ Saved" + (" (replaced the old PDF)" if r["action"] == "replace" else "")
+                if len(r["pdfs"]) > 1: _what += f", split into {len(r['pdfs'])} parts"
+            elif r["status"] == "skipped": _what = "⏭ Skipped: PDF already there"
+            else: _what = "❌ Failed"
+            _tbl.append({"Excel File": r["name"], "Result": _what,
+                         "PDF": ", ".join(os.path.basename(p) for p in r["pdfs"]) or "—",
+                         "Size": _pdf_size(r["bytes"]) if r["pdfs"] else "—",
+                         "Time": _pdf_secs(r["secs"]) if r["secs"] else "—",
+                         "Saved In": r["dest_dir"] or "—"})
+        st.dataframe(pd.DataFrame(_tbl), use_container_width=True, hide_index=True,
+                     height=min(38 + 35 * len(_tbl), 456))
+        for r in _bad:
+            st.error(f"**{r['name']}**: {r['error']}")
+        _left = [r for r in _ok if r["leftovers"]]
+        if _left:
+            st.info("These older PDFs of the same workbooks are still in their folders (left as they were, not deleted): "
+                    + "; ".join(f"{', '.join(r['leftovers'])} (in {r['dest_dir']})" for r in _left), icon="ℹ️")
+        if _ok:
+            _all_pdfs = [p for r in _ok for p in r["pdfs"]]
+            spacer(4)
+            st.markdown('<p class="f-label">Open a PDF or its folder</p>', unsafe_allow_html=True)
+            q1, q2, q3 = st.columns([3, 1, 1])
+            with q1:
+                _sel = st.selectbox("pdf_open_pick", options=_all_pdfs, key="pdf_open_sel", label_visibility="collapsed",
+                                    format_func=lambda p: f"{os.path.basename(p)}   —   {os.path.dirname(p)}")
+            with q2:
+                if st.button("📄  Open PDF", key="pdf_open_pdf_btn", use_container_width=True) and _sel:
+                    _pdf_open(_sel)
+            with q3:
+                if st.button("📂  Open Folder", key="pdf_open_dir_btn", use_container_width=True) and _sel:
+                    _pdf_open(os.path.dirname(_sel))
+
+    spacer(24)
+    st.markdown('<div style="padding-top:14px;border-top:1px solid var(--border);"><p style="font-size:10px;color:#8892A4;letter-spacing:0.8px;text-transform:uppercase;text-align:center;margin:0;line-height:1.9;">Nationwide Insurance &nbsp;&middot;&nbsp; BA Analytics Division<br>Internal Use Only</p></div>', unsafe_allow_html=True)
+    _pdf_keep_all(save=True)

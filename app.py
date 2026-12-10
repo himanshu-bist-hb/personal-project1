@@ -217,10 +217,12 @@ st.session_state.setdefault("cmp_file_ids",            (None, None))
 st.session_state.setdefault("cmp_tracked_bytes",       None)
 st.session_state.setdefault("cmp_tracked_filename",    None)
 st.session_state.setdefault("cmp_tracked_fmt",         None)
+st.session_state.setdefault("cmp_tracked_scope",       None)
 st.session_state.setdefault("cmp_mass_results",        None)
 st.session_state.setdefault("cmp_mass_zip_bytes",      None)
 st.session_state.setdefault("cmp_mass_file_ids",       (None, None))
 st.session_state.setdefault("cmp_mass_fmt",            None)
+st.session_state.setdefault("cmp_mass_scope",          None)
 st.session_state.setdefault("cmp_mass_save_dir",       None)
 st.session_state.setdefault("cmp_mass_output_path",    "")
 
@@ -3392,7 +3394,7 @@ elif active_tool != "comparator":
 # ─── TRACKED PAGES COMPARATOR — helper functions ──────────────────────────────
 
 # Shown under the Generate buttons, so it is easy to see which version is running.
-_CMP_ENGINE_VERSION = "v7 (07-Dec-2026)"
+_CMP_ENGINE_VERSION = "v8 (10-Dec-2026)"
 try:    # changes whenever app.py changes: results made by older code are not offered again
     _CMP_ENGINE_ID = hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:7]
 except Exception:
@@ -3780,6 +3782,74 @@ def _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws) -> bool
             return True
     return False
 
+# ── Pages to include ──────────────────────────────────────────────────────────
+_CMP_SCOPE_CHANGED = "Changed pages only"
+_CMP_SCOPE_ALL     = "Entire rate pages"
+_CMP_SCOPES        = [_CMP_SCOPE_CHANGED, _CMP_SCOPE_ALL]   # the first one is the default
+_CMP_SCOPE_HELP    = ("Changed pages only: just the pages that were added, deleted or show a changed "
+                      "value, and an Index that lists only those pages.\n"
+                      "Entire rate pages: every page, changed or not, and the full Index.")
+
+def _cmp_src_ws(src_wb, name):
+    """Sheet `name` of an openpyxl workbook, or None."""
+    try: return src_wb[name] if src_wb is not None and name in src_wb.sheetnames else None
+    except Exception: return None
+
+def _cmp_page_plan(old_sheets, new_sheets, new_only, deleted_only, sheet_data, old_src_wb, new_src_wb, changed_only) -> dict:
+    """Which pages the tracked pages hold, in tab order (the Index first, then the
+    Proposed Pages order, a deleted page where it was in Current Pages).
+    Entire rate pages: every page. Changed pages only: the new pages, the deleted pages
+    and the pages that show a changed value (_cmp_page_changed), i.e. exactly the pages
+    the Index marks green, red or yellow; the Index is kept and lists only those.
+    A page whose values differ only where the page does not show it (beyond its displayed
+    decimal places, or blank rows) shows no change: listed in "hidden" and left out."""
+    order = _cmp_sheet_order(old_sheets, new_sheets)
+    changed: Set[str] = set(); hidden: List[str] = []
+    for name in order:
+        if _cmp_is_index(name) or name in new_only or name in deleted_only: continue
+        if name in sheet_data: oa, na, cs, _ = sheet_data[name]
+        else: oa, na, cs, _, _ = _cmp_compare_dataframes(old_sheets[name], new_sheets[name])
+        if all(s == "same" for s in cs.values()): continue
+        if _cmp_page_changed(oa, na, cs, _cmp_src_ws(old_src_wb, name), _cmp_src_ws(new_src_wb, name)):
+            changed.add(name)
+        else:
+            hidden.append(name)
+    all_pages = [n for n in order if not _cmp_is_index(n)]
+    pages = [n for n in all_pages if n in new_only or n in deleted_only or n in changed] if changed_only else all_pages
+    keep = set(pages)
+    return {
+        "changed_only": bool(changed_only),
+        "names":     [n for n in order if _cmp_is_index(n) or n in keep],   # sheets of the tracked pages
+        "has_index": any(_cmp_is_index(n) for n in order),
+        "total":     len(all_pages),                                       # pages in the two files together
+        "pages":     len(pages),                                           # pages in the tracked pages
+        "new":       [n for n in pages if n in new_only],
+        "deleted":   [n for n in pages if n in deleted_only],
+        "changed":   changed,
+        "unchanged": [n for n in pages if n not in new_only and n not in deleted_only and n not in changed],
+        "hidden":    hidden,
+    }
+
+def _cmp_plural(n, word) -> str:
+    return f"{n:,} {word}" + ("" if n == 1 else "s")
+
+def _cmp_plan_summary(plan) -> str:
+    """One line (HTML) saying what the tracked pages hold, e.g.
+    "Changed pages only: 12 of 140 pages (2 new · 1 deleted · 9 changed), plus the Index"."""
+    parts = [f"{len(plan['new']):,} new", f"{len(plan['deleted']):,} deleted", f"{len(plan['changed']):,} changed"]
+    if not plan["changed_only"]: parts.append(f"{len(plan['unchanged']):,} unchanged")
+    if plan["changed_only"]:
+        head = f"<strong>{_CMP_SCOPE_CHANGED}</strong>: {plan['pages']:,} of {_cmp_plural(plan['total'], 'page')}"
+    else:
+        head = f"<strong>{_CMP_SCOPE_ALL}</strong>: all {_cmp_plural(plan['total'], 'page')}"
+    text = head + " (" + " &middot; ".join(parts) + ")"
+    if plan["has_index"] and plan["pages"]: text += ", plus the Index"
+    if plan["changed_only"] and plan["hidden"]:
+        n = len(plan["hidden"])
+        text += (f". {_cmp_plural(n, 'page')} {'differs' if n == 1 else 'differ'} only where the page does not "
+                 f"show it (beyond the decimal places displayed), so {'it is' if n == 1 else 'they are'} not included")
+    return text + "."
+
 def _cmp_column_widths(src_ws):
     """Yield (column index, width). openpyxl stores adjacent equal-width columns as
     one min..max entry, so expand it; otherwise numbers can show as ####."""
@@ -4056,10 +4126,15 @@ def _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered, new_only, dele
     buf = io.BytesIO(); wb.save(buf)
     return _cmp_finalize_xml(buf.getvalue(), wb)
 
-def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw) -> bytes:
+def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw, plan=None) -> Optional[bytes]:
+    """`plan` (_cmp_page_plan) says which pages to include; none given = every page.
+    None when Changed pages only finds no page to track."""
     old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
+    if plan is None:
+        plan = _cmp_page_plan(old_sheets, new_sheets, new_only, deleted_only, sheet_data, old_src_wb, new_src_wb, False)
+    if plan["changed_only"] and not plan["pages"]: return None
     wb = openpyxl.Workbook(); wb.remove(wb.active)
-    all_names = _cmp_sheet_order(old_sheets, new_sheets)
+    all_names = plan["names"]; changed_pages = plan["changed"]
 
     def _get_src_ws(wb_obj, sn):
         if wb_obj is None: return None
@@ -4106,7 +4181,7 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
         ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
         ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 
-    index_ws = None; changed_pages: Set[str] = set()
+    index_ws = None
     for name in all_names:
         if _cmp_is_index(name):
             # not compared: rebuilt below as the index of the tracked pages
@@ -4158,7 +4233,6 @@ def _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only, deleted_only, 
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["modified"] if has_chg else _CMP_TAB_COLOR["unchanged"]
             new_src_ws = _get_src_ws(new_src_wb, name)
             old_src_ws = _get_src_ws(old_src_wb, name)
-            if _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws): changed_pages.add(name)
             sep_col = nc_new+1; old_start = sep_col+1
             for i in range(nr):
                 rs = row_status.get(i,"same")
@@ -4281,10 +4355,15 @@ def _cmp_finalize_xml(wb_bytes, wb_obj, rich_map=None) -> bytes:
                 zout.writestr(item, data)
     return out_buf.getvalue()
 
-def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw) -> bytes:
+def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, sheet_stats, sheet_data, old_fn, new_fn, old_raw, new_raw, plan=None) -> Optional[bytes]:
+    """`plan` (_cmp_page_plan) says which pages to include; none given = every page.
+    None when Changed pages only finds no page to track."""
     old_src_wb = _cmp_load_src_wb(old_raw, old_fn); new_src_wb = _cmp_load_src_wb(new_raw, new_fn)
+    if plan is None:
+        plan = _cmp_page_plan(old_sheets, new_sheets, new_only, deleted_only, sheet_data, old_src_wb, new_src_wb, False)
+    if plan["changed_only"] and not plan["pages"]: return None
     wb = openpyxl.Workbook(); wb.remove(wb.active)
-    all_names = _cmp_sheet_order(old_sheets, new_sheets)
+    all_names = plan["names"]; changed_pages = plan["changed"]
     rich_cells: Dict[str, Dict[str,tuple]] = {}
 
     def _get_src_ws(wb_obj, sn):
@@ -4304,7 +4383,7 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
             ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 
-    index_ws = None; changed_pages: Set[str] = set()
+    index_ws = None
     for name in all_names:
         if _cmp_is_index(name):
             # not compared: rebuilt below as the index of the tracked pages
@@ -4344,7 +4423,6 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
             has_chg = (sv.get("changed_cells",0)+sv.get("added_rows",0)+sv.get("deleted_rows",0)) > 0
             ws.sheet_properties.tabColor = _CMP_TAB_COLOR["modified"] if has_chg else _CMP_TAB_COLOR["unchanged"]
             new_src_ws = _get_src_ws(new_src_wb, name); old_src_ws = _get_src_ws(old_src_wb, name)
-            if _cmp_page_changed(old_a, new_a, cell_status, old_src_ws, new_src_ws): changed_pages.add(name)
             for i in range(nr):
                 rs = row_status.get(i,"same")
                 for j in range(nc):
@@ -4386,7 +4464,9 @@ def _cmp_build_inline_excel(old_sheets, new_sheets, new_only, deleted_only, shee
     buf = io.BytesIO(); wb.save(buf)
     return _cmp_finalize_xml(buf.getvalue(), wb, rich_cells)
 
-def _cmp_process_file_pair(old_f, new_f, fmt):
+def _cmp_process_file_pair(old_f, new_f, fmt, changed_only=False):
+    """(tracked pages bytes, stats). The bytes are None when there is nothing to track
+    (Changed pages only and no page changed) or on an error (stats["error"])."""
     try:
         old_raw = _cmp_file_bytes(old_f); new_raw = _cmp_file_bytes(new_f)
         old_sheets = _cmp_read_excel_sheets(old_raw, old_f.name)
@@ -4399,14 +4479,18 @@ def _cmp_process_file_pair(old_f, new_f, fmt):
         for sname in common_s:
             oa, na, cs, rs, stats = _cmp_compare_dataframes(old_sheets[sname], new_sheets[sname])
             sheet_stats_s[sname] = stats; sheet_data_s[sname] = (oa, na, cs, rs)
+        plan = _cmp_page_plan(old_sheets, new_sheets, new_only_s, deleted_only_s, sheet_data_s,
+                              _cmp_load_src_wb(old_raw, old_f.name), _cmp_load_src_wb(new_raw, new_f.name), changed_only)
         if fmt == "Side-by-Side":
-            tracked = _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only_s, deleted_only_s, sheet_stats_s, sheet_data_s, old_f.name, new_f.name, old_raw, new_raw)
+            tracked = _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only_s, deleted_only_s, sheet_stats_s, sheet_data_s, old_f.name, new_f.name, old_raw, new_raw, plan)
         else:
-            tracked = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_s, deleted_only_s, sheet_stats_s, sheet_data_s, old_f.name, new_f.name, old_raw, new_raw)
+            tracked = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_s, deleted_only_s, sheet_stats_s, sheet_data_s, old_f.name, new_f.name, old_raw, new_raw, plan)
         total_chg = sum(v["changed_cells"]+v["added_rows"]+v["deleted_rows"] for v in sheet_stats_s.values())
         modified_s = sum(1 for v in sheet_stats_s.values() if v["changed_cells"]+v["added_rows"]+v["deleted_rows"] > 0)
         return tracked, {
             "error": None, "current_file": old_f.name, "proposed_file": new_f.name,
+            "file_created": tracked is not None, "tracked_pages": plan["pages"] if tracked is not None else 0,
+            "total_pages": plan["total"], "hidden_pages": len(plan["hidden"]) if plan["changed_only"] else 0,
             "total_sheets": len(old_names_s | new_names_s), "new_sheets": len(new_only_s),
             "deleted_sheets": len(deleted_only_s), "modified_sheets": modified_s,
             "unchanged_sheets": len(common_s) - modified_s,
@@ -4442,14 +4526,18 @@ if active_tool == "comparator":
                                         help="The proposed / updated version of the rate pages")
 
         spacer(8)
-        st.markdown('<div class="sec-label">&#9881; &nbsp;Export Format &amp; Generate</div>', unsafe_allow_html=True)
-        fmt_col, btn_col = st.columns([2, 1])
+        st.markdown('<div class="sec-label">&#9881; &nbsp;Export Options &amp; Generate</div>', unsafe_allow_html=True)
+        fmt_col, scope_col, btn_col = st.columns([1, 1.25, 1])
         with fmt_col:
             st.markdown('<p class="f-label">&#128202; &nbsp;Tracked Pages Format</p>', unsafe_allow_html=True)
             st.radio("cmp_export_fmt",
                      options=["Side-by-Side","Inline Diff"], index=1, horizontal=True,
                      label_visibility="collapsed", key="cmp_ind_fmt",
                      help="Side-by-Side: OLD on left, NEW on right.\nInline Diff: single table — changed cells show ~~old~~ new.")
+        with scope_col:
+            st.markdown('<p class="f-label">&#128209; &nbsp;Pages to Include</p>', unsafe_allow_html=True)
+            st.radio("cmp_export_scope", options=_CMP_SCOPES, index=0, horizontal=True,
+                     label_visibility="collapsed", key="cmp_ind_scope", help=_CMP_SCOPE_HELP)
         with btn_col:
             spacer(20)
             _ind_gen = st.button("⚙️  Generate Tracked Pages", type="primary",
@@ -4466,6 +4554,8 @@ if active_tool == "comparator":
                 <li>Upload your <strong>Current Pages</strong> Excel on the left.</li>
                 <li>Upload your <strong>Proposed Pages</strong> Excel on the right.</li>
                 <li>Choose <strong>Side-by-Side</strong> or <strong>Inline Diff</strong> format.</li>
+                <li>Choose the pages to include: <strong>Changed pages only</strong> (default — just the new, deleted
+                    and changed pages, with an Index of those pages) or <strong>Entire rate pages</strong> (every page, full Index).</li>
                 <li>Click <strong>⚙️ Generate Tracked Pages</strong>.</li>
               </ol>
               <strong>Detected changes:</strong>
@@ -4485,9 +4575,11 @@ if active_tool == "comparator":
                 st.session_state.cmp_tracked_bytes    = None
                 st.session_state.cmp_tracked_filename = None
                 st.session_state.cmp_tracked_fmt      = None
+                st.session_state.cmp_tracked_scope    = None
 
             if _ind_gen:
                 _fmt = st.session_state.get("cmp_ind_fmt","Inline Diff")
+                _scope = st.session_state.get("cmp_ind_scope", _CMP_SCOPE_CHANGED)
                 ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
                 tracked_fname = f"{os.path.splitext(new_file.name)[0]} - Tracked Pages.xlsx"
                 with st.spinner("Reading workbooks…"):
@@ -4506,12 +4598,16 @@ if active_tool == "comparator":
                         for sname in common_g:
                             oa, na, cs, rs, stats = _cmp_compare_dataframes(old_sheets[sname], new_sheets[sname])
                             sheet_stats_g[sname] = stats; sheet_data_g[sname] = (oa, na, cs, rs)
+                    with st.spinner("Finding the pages to include…"):
+                        plan_g = _cmp_page_plan(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_data_g,
+                                                _cmp_load_src_wb(old_raw, old_file.name), _cmp_load_src_wb(new_raw, new_file.name),
+                                                _scope == _CMP_SCOPE_CHANGED)
                     if _fmt == "Side-by-Side":
                         with st.spinner("Generating Tracked Pages (Side-by-Side)…"):
-                            tracked_bytes = _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw)
+                            tracked_bytes = _cmp_build_sidebyside_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw, plan_g)
                     else:
                         with st.spinner("Generating Tracked Pages (Inline Diff)…"):
-                            tracked_bytes = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw)
+                            tracked_bytes = _cmp_build_inline_excel(old_sheets, new_sheets, new_only_g, deleted_only_g, sheet_stats_g, sheet_data_g, old_file.name, new_file.name, old_raw, new_raw, plan_g)
                     with st.spinner("Building highlighted summary report…"):
                         report_bytes = _cmp_build_highlighted_excel(old_sheets, new_sheets, ordered_g, new_only_g, deleted_only_g, sheet_stats_g, old_file.name, new_file.name, old_raw, new_raw)
                         report_fname = f"excel_diff_{ts}.xlsx"
@@ -4521,10 +4617,12 @@ if active_tool == "comparator":
                         "sheet_stats":sheet_stats_g,"sheet_data":sheet_data_g,
                         "old_name":old_file.name,"new_name":new_file.name,
                         "report_bytes":report_bytes,"report_fname":report_fname,
+                        "plan":plan_g,
                     }
                     st.session_state.cmp_tracked_bytes    = tracked_bytes
                     st.session_state.cmp_tracked_filename = tracked_fname
                     st.session_state.cmp_tracked_fmt      = _fmt
+                    st.session_state.cmp_tracked_scope    = _scope
                     st.session_state.cmp_file_ids         = _cur_fids
                 else:
                     st.error("Could not read one or both files. Please check they are valid Excel workbooks.")
@@ -4532,7 +4630,7 @@ if active_tool == "comparator":
             _cd = st.session_state.cmp_comp_data
             if _cd is None:
                 spacer(8)
-                st.info("Both files are ready. Choose a format and click **⚙️ Generate Tracked Pages** to run the comparison.", icon="ℹ️")
+                st.info("Both files are ready. Choose a format and the pages to include, then click **⚙️ Generate Tracked Pages** to run the comparison.", icon="ℹ️")
             else:
                 old_sheets   = _cd["old_sheets"];  new_sheets   = _cd["new_sheets"]
                 ordered      = _cd["ordered"];     new_only     = _cd["new_only"]
@@ -4620,26 +4718,41 @@ if active_tool == "comparator":
 
                 spacer(12)
                 st.markdown('<div class="sec-label">&#128190; &nbsp;Export</div>', unsafe_allow_html=True)
+                _tfmt   = st.session_state.cmp_tracked_fmt or "Inline Diff"
+                _tscope = st.session_state.cmp_tracked_scope or _CMP_SCOPE_CHANGED
+                _plan   = _cd.get("plan")
+                if (st.session_state.get("cmp_ind_fmt", _tfmt) != _tfmt
+                        or st.session_state.get("cmp_ind_scope", _tscope) != _tscope):
+                    st.warning(f"These results were made with **{_tfmt}** · **{_tscope}**. Click "
+                               "**⚙️ Generate Tracked Pages** again to use the options now selected above.", icon="⚠️")
+                if _plan:
+                    st.markdown(f'<p style="font-size:12.5px;color:var(--text);margin:2px 0 10px;">&#128209; &nbsp;'
+                                f'Tracked Pages hold &mdash; {_cmp_plan_summary(_plan)}</p>', unsafe_allow_html=True)
                 exp_c1, exp_c2 = st.columns(2)
                 with exp_c1:
                     if st.session_state.cmp_tracked_bytes:
-                        _tfmt = st.session_state.cmp_tracked_fmt or "Inline Diff"
                         st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
                         st.download_button(
-                            label="📋 Download Tracked Pages" + (" — Side-by-Side" if _tfmt=="Side-by-Side" else " — Inline Diff"),
+                            label=f"📋 Download Tracked Pages — {_tfmt} · "
+                                  + ("Changed Pages" if _tscope == _CMP_SCOPE_CHANGED else "All Pages"),
                             data=st.session_state.cmp_tracked_bytes,
                             file_name=st.session_state.cmp_tracked_filename,
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             use_container_width=True, type="primary",
                         )
                         st.markdown('</div>', unsafe_allow_html=True)
+                    else:
+                        st.info("No page was added or deleted, and no page shows a changed value, so there are "
+                                "no tracked pages to create. To get every page anyway, choose "
+                                f"**{_CMP_SCOPE_ALL}** and click **⚙️ Generate Tracked Pages** again.", icon="ℹ️")
                 with exp_c2:
                     st.download_button(
                         label="📥 Download Highlighted Summary",
                         data=_cd["report_bytes"], file_name=_cd["report_fname"],
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         use_container_width=True,
-                        help="Colour-coded sheet tabs and highlighted cells",
+                        help="Colour-coded sheet tabs and highlighted cells. Always covers every sheet, "
+                             "whichever Pages to Include option is chosen.",
                     )
 
         spacer(24)
@@ -4697,12 +4810,17 @@ if active_tool == "comparator":
             st.markdown('<p class="f-hint">No location set — files available as ZIP download only.</p>', unsafe_allow_html=True)
 
         spacer(4)
-        st.markdown('<p class="f-label">&#128202; &nbsp;Tracked Pages Format</p>', unsafe_allow_html=True)
-        mfmt_col, mbtn_col = st.columns([2,1])
+        mfmt_col, mscope_col, mbtn_col = st.columns([1, 1.25, 1])
         with mfmt_col:
+            st.markdown('<p class="f-label">&#128202; &nbsp;Tracked Pages Format</p>', unsafe_allow_html=True)
             st.radio("cmp_mass_fmt_sel", options=["Side-by-Side","Inline Diff"], index=1, horizontal=True,
                      label_visibility="collapsed", key="cmp_mass_fmt_radio")
+        with mscope_col:
+            st.markdown('<p class="f-label">&#128209; &nbsp;Pages to Include</p>', unsafe_allow_html=True)
+            st.radio("cmp_mass_scope_sel", options=_CMP_SCOPES, index=0, horizontal=True,
+                     label_visibility="collapsed", key="cmp_mass_scope_radio", help=_CMP_SCOPE_HELP)
         with mbtn_col:
+            spacer(20)
             _mass_gen = st.button("⚙️  Generate All Tracked Pages", type="primary",
                                   use_container_width=True, key="cmp_mass_generate_btn",
                                   disabled=not (mass_cur and mass_prop))
@@ -4718,9 +4836,12 @@ if active_tool == "comparator":
                 <li>Do the same for <em>Proposed Pages</em>.</li>
                 <li>Files are matched automatically — only the <strong>date portion</strong> (DD-MM-YYYY) may differ in the filename.</li>
                 <li>Set an <strong>Output Save Location</strong> (optional) — files are also available as a ZIP download.</li>
+                <li>Choose the pages to include: <strong>Changed pages only</strong> (default — just the new, deleted
+                    and changed pages, with an Index of those pages) or <strong>Entire rate pages</strong> (every page, full Index).</li>
                 <li>Click <strong>⚙️ Generate All Tracked Pages</strong>.</li>
               </ol>
               <strong>Output naming:</strong> each file is named after the Proposed Pages file with <em>" - TRACKED PAGES"</em> appended.
+              With <strong>Changed pages only</strong>, a file pair where no page changed gets no file.
             </div>""", unsafe_allow_html=True)
         else:
             _mass_cur_fid  = "|".join(sorted(f"{f.name}:{f.size}" for f in mass_cur))
@@ -4730,6 +4851,7 @@ if active_tool == "comparator":
                 st.session_state.cmp_mass_results   = None
                 st.session_state.cmp_mass_zip_bytes = None
                 st.session_state.cmp_mass_fmt       = None
+                st.session_state.cmp_mass_scope     = None
 
             matched_pairs, unmatched_cur, unmatched_prop = _cmp_match_pairs(mass_cur, mass_prop)
             spacer(8)
@@ -4751,7 +4873,8 @@ if active_tool == "comparator":
                 st.warning("No matching file pairs found. Check that filenames match (aside from the date portion).")
             else:
                 if _mass_gen:
-                    _mfmt = st.session_state.get("cmp_mass_fmt_radio","Inline Diff")
+                    _mfmt   = st.session_state.get("cmp_mass_fmt_radio","Inline Diff")
+                    _mscope = st.session_state.get("cmp_mass_scope_radio", _CMP_SCOPE_CHANGED)
                     ts    = datetime.now().strftime("%Y%m%d_%H%M%S")
                     _disk_dir: Optional[str] = None
                     if _raw_mass_path:
@@ -4759,53 +4882,65 @@ if active_tool == "comparator":
                         try: os.makedirs(_disk_dir, exist_ok=True)
                         except Exception as _me: st.error(f"Could not create output folder: {_me}"); _disk_dir = None
 
-                    mass_results_list = []; zip_buf = io.BytesIO(); total_pairs = len(matched_pairs)
+                    mass_results_list = []; zip_buf = io.BytesIO(); total_pairs = len(matched_pairs); n_written = 0
                     with st.status(f"&#9881; Generating {total_pairs} Tracked Page(s)…", expanded=True) as _status:
                         prog = st.progress(0, text="Initialising…")
                         with zipfile.ZipFile(zip_buf,"w",compression=zipfile.ZIP_DEFLATED) as zf:
                             for idx, (cur_f, prop_f) in enumerate(matched_pairs):
                                 st.write(f"**[{idx+1}/{total_pairs}]** Processing `{prop_f.name}`…")
                                 prog.progress(idx/total_pairs, text=f"Processing {idx+1} of {total_pairs}: {prop_f.name}")
-                                tracked_bytes, stats = _cmp_process_file_pair(cur_f, prop_f, _mfmt)
+                                tracked_bytes, stats = _cmp_process_file_pair(cur_f, prop_f, _mfmt, _mscope == _CMP_SCOPE_CHANGED)
                                 mass_results_list.append(stats)
                                 if tracked_bytes:
                                     stem = os.path.splitext(prop_f.name)[0]
                                     out_fname = f"{stem} - TRACKED PAGES.xlsx"
-                                    zf.writestr(out_fname, tracked_bytes)
+                                    zf.writestr(out_fname, tracked_bytes); n_written += 1
                                     if _disk_dir:
                                         try:
                                             with open(os.path.join(_disk_dir, out_fname),"wb") as fh:
                                                 fh.write(tracked_bytes)
                                         except Exception as _we: stats["save_error"] = str(_we)
+                                elif not stats.get("error"):
+                                    st.write("&nbsp;&nbsp;&nbsp;&nbsp;↳ No page changed — no file created.")
                         prog.progress(1.0, text=f"✅ Done — {total_pairs} file(s) processed.")
                         _status.update(label=f"✅ Complete — {total_pairs} file(s) processed.", state="complete", expanded=False)
 
                     st.session_state.cmp_mass_results   = mass_results_list
-                    st.session_state.cmp_mass_zip_bytes = zip_buf.getvalue()
+                    st.session_state.cmp_mass_zip_bytes = zip_buf.getvalue() if n_written else None
                     st.session_state.cmp_mass_fmt       = _mfmt
+                    st.session_state.cmp_mass_scope     = _mscope
                     st.session_state.cmp_mass_file_ids  = _mass_fids
                     st.session_state.cmp_mass_save_dir  = _disk_dir
 
                 _mr = st.session_state.cmp_mass_results
                 if _mr is None:
                     spacer(8)
-                    st.info(f"**{len(matched_pairs)} pair(s)** ready. Choose a format and click **⚙️ Generate All Tracked Pages** to start.", icon="ℹ️")
+                    st.info(f"**{len(matched_pairs)} pair(s)** ready. Choose a format and the pages to include, then click **⚙️ Generate All Tracked Pages** to start.", icon="ℹ️")
                 else:
                     ok_results  = [r for r in _mr if not r.get("error")]
                     err_results = [r for r in _mr if r.get("error")]
+                    created     = [r for r in ok_results if r.get("file_created")]
                     total_files_proc = len(ok_results)
                     total_chg_across = sum(r["total_changes"]   for r in ok_results)
                     total_cell_across= sum(r["changed_cells"]   for r in ok_results)
                     total_add_across = sum(r["added_rows"]      for r in ok_results)
                     total_del_across = sum(r["deleted_rows"]    for r in ok_results)
-                    files_with_chg   = sum(1 for r in ok_results if r["total_changes"]>0)
+                    # a new or deleted sheet is a change too
+                    files_with_chg   = sum(1 for r in ok_results if r["total_changes"] or r["new_sheets"] or r["deleted_sheets"])
                     files_no_chg     = total_files_proc - files_with_chg
+                    _mfmt_label   = st.session_state.cmp_mass_fmt or "Inline Diff"
+                    _mscope_label = st.session_state.cmp_mass_scope or _CMP_SCOPE_CHANGED
 
                     spacer(12)
                     st.markdown('<div class="sec-label">&#128200; &nbsp;Batch Summary</div>', unsafe_allow_html=True)
+                    if (st.session_state.get("cmp_mass_fmt_radio", _mfmt_label) != _mfmt_label
+                            or st.session_state.get("cmp_mass_scope_radio", _mscope_label) != _mscope_label):
+                        st.warning(f"These results were made with **{_mfmt_label}** · **{_mscope_label}**. Click "
+                                   "**⚙️ Generate All Tracked Pages** again to use the options now selected above.", icon="⚠️")
                     st.markdown(f"""
                     <div class="cmp-metric-grid">
                       <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--nw-deep)">{total_files_proc}</div><div class="cmp-metric-label">Files Processed</div></div>
+                      <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--nw-blue)">{len(created)}</div><div class="cmp-metric-label">Tracked Files Created</div></div>
                       <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:var(--gold)">{files_with_chg}</div><div class="cmp-metric-label">Files With Changes</div></div>
                       <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:#10b981">{files_no_chg}</div><div class="cmp-metric-label">Files Unchanged</div></div>
                       <div class="cmp-metric-card"><div class="cmp-metric-val" style="color:#dc2626">{total_chg_across:,}</div><div class="cmp-metric-label">Total Changes</div></div>
@@ -4820,20 +4955,46 @@ if active_tool == "comparator":
                     tbl_rows = []
                     for r in _mr:
                         if r.get("error"):
-                            tbl_rows.append({"Current File":r.get("current_file","—"),"Proposed File":r.get("proposed_file","—"),"Status":f"❌ Error: {r['error']}","Sheets":"—","New":"—","Deleted":"—","Modified":"—","Changed Cells":"—","Added Rows":"—","Deleted Rows":"—"})
+                            tbl_rows.append({"Current File":r.get("current_file","—"),"Proposed File":r.get("proposed_file","—"),"Status":f"❌ Error: {r['error']}","Pages in File":"—","Sheets":"—","New":"—","Deleted":"—","Modified":"—","Changed Cells":"—","Added Rows":"—","Deleted Rows":"—"})
                         else:
-                            status = "✅ No changes" if r["total_changes"]==0 else f"🟡 {r['total_changes']:,} changes"
-                            tbl_rows.append({"Current File":r["current_file"],"Proposed File":r["proposed_file"],"Status":status,"Sheets":r["total_sheets"],"New":r["new_sheets"],"Deleted":r["deleted_sheets"],"Modified":r["modified_sheets"],"Changed Cells":r["changed_cells"],"Added Rows":r["added_rows"],"Deleted Rows":r["deleted_rows"]})
+                            bits = []
+                            if r["total_changes"]:  bits.append(f"{r['total_changes']:,} changes")
+                            if r["new_sheets"]:     bits.append(f"{r['new_sheets']} new sheet" + ("s" if r["new_sheets"] != 1 else ""))
+                            if r["deleted_sheets"]: bits.append(f"{r['deleted_sheets']} deleted sheet" + ("s" if r["deleted_sheets"] != 1 else ""))
+                            status = ("🟡 " + ", ".join(bits)) if bits else "✅ No changes"
+                            pages_in = (f"{r['tracked_pages']:,} of {r['total_pages']:,}" if r.get("file_created")
+                                        else "None — no file created")
+                            tbl_rows.append({"Current File":r["current_file"],"Proposed File":r["proposed_file"],"Status":status,"Pages in File":pages_in,"Sheets":r["total_sheets"],"New":r["new_sheets"],"Deleted":r["deleted_sheets"],"Modified":r["modified_sheets"],"Changed Cells":r["changed_cells"],"Added Rows":r["added_rows"],"Deleted Rows":r["deleted_rows"]})
                     st.dataframe(pd.DataFrame(tbl_rows), use_container_width=True, hide_index=True, height=min(400, 60+38*len(tbl_rows)))
                     if err_results:
                         st.error(f"{len(err_results)} file(s) failed — see Status column above.")
+                    _n_nofile = sum(1 for r in ok_results if not r.get("file_created"))
+                    _notes = []
+                    if _mscope_label == _CMP_SCOPE_CHANGED:
+                        _notes.append(f"<strong>{_CMP_SCOPE_CHANGED}</strong>: each file holds just its new, deleted and changed pages, "
+                                      "and an Index of those pages.")
+                        if _n_nofile:
+                            _notes.append(f"{_n_nofile} file pair(s) had no page that changed, so no file was created for "
+                                          f"{'it' if _n_nofile == 1 else 'them'}.")
+                        if sum(r.get("hidden_pages", 0) for r in ok_results):
+                            _notes.append("Pages whose values differ only where the page does not show it (beyond the decimal "
+                                          "places displayed) are not included.")
+                    else:
+                        _notes.append(f"<strong>{_CMP_SCOPE_ALL}</strong>: each file holds every page and the full Index.")
+                    st.markdown(f'<p style="font-size:12.5px;color:var(--text);margin:6px 0 0;">&#128209; &nbsp;{" ".join(_notes)}</p>',
+                                unsafe_allow_html=True)
 
                     spacer(8)
                     st.markdown('<div class="sec-label">&#128190; &nbsp;Output</div>', unsafe_allow_html=True)
                     _saved_dir = st.session_state.cmp_mass_save_dir
-                    save_errors = [r for r in ok_results if r.get("save_error")]
-                    if _saved_dir:
-                        saved_count = len(ok_results) - len(save_errors)
+                    save_errors = [r for r in created if r.get("save_error")]
+                    if not created:
+                        if ok_results and _mscope_label == _CMP_SCOPE_CHANGED:
+                            st.info("No file pair had a page that was added, deleted or shows a changed value, so no tracked "
+                                    f"pages were created. To get every page anyway, choose **{_CMP_SCOPE_ALL}** and click "
+                                    "**⚙️ Generate All Tracked Pages** again.", icon="ℹ️")
+                    elif _saved_dir:
+                        saved_count = len(created) - len(save_errors)
                         if saved_count: st.success(f"**{saved_count} file(s) saved** to `{_saved_dir}`", icon="✅")
                         if save_errors:
                             # usually the old tracked page is still open in Excel, which locks the file
@@ -4845,15 +5006,16 @@ if active_tool == "comparator":
                     else:
                         st.info("No save location was set — files available as ZIP download only.", icon="ℹ️")
 
-                    _mfmt_label = st.session_state.get("cmp_mass_fmt","Inline Diff")
-                    st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
-                    st.download_button(
-                        label=f"📦 Download All Tracked Pages (ZIP) — {_mfmt_label}",
-                        data=st.session_state.cmp_mass_zip_bytes,
-                        file_name=f"tracked_pages_batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
-                        mime="application/zip", use_container_width=True, type="primary",
-                    )
-                    st.markdown('</div>', unsafe_allow_html=True)
+                    if st.session_state.cmp_mass_zip_bytes:
+                        st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
+                        st.download_button(
+                            label=f"📦 Download All Tracked Pages (ZIP) — {_mfmt_label} · "
+                                  + ("Changed Pages" if _mscope_label == _CMP_SCOPE_CHANGED else "All Pages"),
+                            data=st.session_state.cmp_mass_zip_bytes,
+                            file_name=f"tracked_pages_batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
+                            mime="application/zip", use_container_width=True, type="primary",
+                        )
+                        st.markdown('</div>', unsafe_allow_html=True)
 
         spacer(24)
         st.markdown('<div style="padding-top:14px;border-top:1px solid var(--border);"><p style="font-size:10px;color:#8892A4;letter-spacing:0.8px;text-transform:uppercase;text-align:center;margin:0;line-height:1.9;">Nationwide Insurance &nbsp;&middot;&nbsp; BA Analytics Division<br>Internal Use Only</p></div>', unsafe_allow_html=True)

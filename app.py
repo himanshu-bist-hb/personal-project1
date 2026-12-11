@@ -205,7 +205,6 @@ st.session_state.setdefault("cp_hex_result",   None)
 # Streamlit empties whenever the page is left), with what was read from it.
 st.session_state.setdefault("fcp_file",         None)    # {"name","bytes","id","info"} or None
 st.session_state.setdefault("fcp_upload_reset", 0)
-st.session_state.setdefault("fcp_pages",        {})      # {PageCode: ticked}; a page not in it is ticked
 st.session_state.setdefault("fcp_save_dir",     "")
 st.session_state.setdefault("fcp_confirm_step", "idle")  # idle | confirm | processing | pdf_processing
 st.session_state.setdefault("fcp_run_status",   "idle")  # idle | success | error
@@ -263,9 +262,11 @@ LOB_NAV = [("Business Auto","🚗"),
     ("Commercial Property", "🏬"),
     ("Farm Commercial Property", "🌾"),
     ("General Liability", "⚖️"),
-    ("Property",          "🏠"),
+    ("Work Comp",         "👷"),
 ]
 LOB_NAMES   = [l for l, _ in LOB_NAV]
+if st.session_state.lob not in LOB_NAMES:     # e.g. a LOB since removed from the sidebar
+    st.session_state.lob = LOB_NAMES[0]
 LOB_OPTIONS = [f"{ic}  {nm}" for nm, ic in LOB_NAV]
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -939,14 +940,14 @@ active_tool = st.session_state.active_tool
 if active_tool != "pdf_converter":
     st.session_state._pdf_on_page = False      # Excel to PDF puts its options back on return
 if active_tool in _SERVICE_TOOLS or active_lob != "Farm Commercial Property":
-    st.session_state._fcp_on_page = False      # Farm CP puts its tick boxes back on return
+    st.session_state._fcp_on_page = False      # Farm CP resets its uploader state on return
 
-LOB_ICONS = {"Business Auto":"🚗","General Liability":"⚖️","Farm Auto":"🚜","Property":"🏠","Business Owners Policy":"🏢","Commercial Property":"🏬","Farm Commercial Property":"🌾"}
+LOB_ICONS = {"Business Auto":"🚗","General Liability":"⚖️","Farm Auto":"🚜","Work Comp":"👷","Business Owners Policy":"🏢","Commercial Property":"🏬","Farm Commercial Property":"🌾"}
 LOB_SUBS  = {
     "Business Auto":     "Upload proposed ratebooks &nbsp;&middot;&nbsp; Configure options &nbsp;&middot;&nbsp; Generate output",
     "General Liability": "General Liability rate page configuration",
     "Farm Auto":         "Farm Auto rate page configuration",
-    "Property":          "Property rate page configuration",
+    "Work Comp":         "Work Comp rate page configuration",
     "Business Owners Policy": "All Programs rate page configuration",
     "Commercial Property": "Upload ratebooks &nbsp;&middot;&nbsp; Choose Small / Middle Market contents &nbsp;&middot;&nbsp; Generate output",
     "Farm Commercial Property": "Upload the NWAG ratebook &nbsp;&middot;&nbsp; Choose rate pages &nbsp;&middot;&nbsp; Generate output",
@@ -3471,33 +3472,14 @@ elif active_lob == "Farm Commercial Property":
         if st.button("Check the Input File again", key="fcp_cfg_retry"):
             st.rerun()
     else:
-        fcp_pages = st.session_state.fcp_pages
         fcp_file = st.session_state.fcp_file
-        # Coming from another page: Streamlit has dropped the widgets' state, so put it back
-        # from fcp_pages / forget the uploader's last state. While on the page the widgets keep it.
-        fcp_arriving = not st.session_state.get("_fcp_on_page")
-        st.session_state._fcp_on_page = True
-        if fcp_arriving:
+        # Coming from another page: Streamlit has emptied the uploader, so forget its last state.
+        if not st.session_state.get("_fcp_on_page"):
             st.session_state._fcp_up_had_file = False
+        st.session_state._fcp_on_page = True
 
-        # ── Rate pages to build (one tick box per page in the Input File) ──────
-        st.markdown('<div class="sec-label">&#128209; &nbsp;Rate Pages to Build</div>', unsafe_allow_html=True)
-        with st.container(border=True):
-            per_row = 3
-            for start in range(0, len(fcp_cfg.pages), per_row):
-                cols = st.columns(per_row)
-                for col, page in zip(cols, fcp_cfg.pages[start:start + per_row]):
-                    with col:
-                        wkey = f"fcp_w_{page.code}"
-                        if fcp_arriving or wkey not in st.session_state:
-                            st.session_state[wkey] = fcp_pages.get(page.code, True)   # ticked unless unticked before
-                        fcp_pages[page.code] = st.checkbox(
-                            page.tab, key=wkey,
-                            help=f"{page.title} · {page.subtitle} — from the ratebook's '{page.ratebook_sheet}' sheet")
-            st.markdown('<p class="f-hint" style="margin:2px 0 0;">The pages, their titles and the ratebook sheet and '
-                        'columns each one shows are set in <code>FCP/FCP Input File.xlsx</code>.</p>', unsafe_allow_html=True)
-        chosen = [p for p in fcp_cfg.pages if fcp_pages.get(p.code, True)]
-        spacer(16)
+        # Every page in the FCP Input File's Rate Pages tab is built; there is nothing to choose.
+        chosen = list(fcp_cfg.pages)
 
         L, R = st.columns([13, 7], gap="large")
 
@@ -3584,9 +3566,6 @@ elif active_lob == "Farm Commercial Property":
             else:
                 rb_sub = f'{_html.escape(info["state"])} ({info["state_abb"]}) &middot; effective {info["effective"]}'
             checks = [
-                (bool(chosen), f'Rate Pages Selected &nbsp;<span style="font-size:10px;color:#6B7A9E;font-weight:400;">'
-                               f'{len(chosen)}/{len(fcp_cfg.pages)}</span>',
-                 _html.escape(", ".join(p.tab for p in chosen)) or "Not yet selected", "rate page selection"),
                 (rb_ok, "NWAG ratebook", rb_sub, "NWAG ratebook"),
                 (bool(sdv), "Save location", _html.escape(("…"+sdv[-36:]) if len(sdv)>38 else sdv) if sdv else "Not yet selected",
                  "save location"),
@@ -3685,7 +3664,7 @@ elif active_lob == "Farm Commercial Property":
 elif active_tool not in _SERVICE_TOOLS:
     CS = {
         "General Liability": ("&#9878;",  "General Liability", 'Wire up your GL backend in the <code>elif active_lob == "General Liability"</code> block.'),
-        "Property":          ("&#127968;", "Property",          'Wire up your Property backend in the <code>elif active_lob == "Property"</code> block.'),
+        "Work Comp":         ("&#128119;", "Work Comp",         'Wire up your Work Comp backend in the <code>elif active_lob == "Work Comp"</code> block.'),
     }
     ic, ti, de = CS[active_lob]
     st.markdown(f"""

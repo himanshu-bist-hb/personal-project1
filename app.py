@@ -200,6 +200,19 @@ st.session_state.setdefault("cp_hex_status",   "idle")
 st.session_state.setdefault("cp_hex_msg",      "")
 st.session_state.setdefault("cp_hex_result",   None)
 
+# ─── Farm CP (Farm Commercial Property) session state ───────────────────────
+# One upload only: the NWAG ratebook. Kept here (not in the uploader widget, which
+# Streamlit empties whenever the page is left), with what was read from it.
+st.session_state.setdefault("fcp_file",         None)    # {"name","bytes","id","info"} or None
+st.session_state.setdefault("fcp_upload_reset", 0)
+st.session_state.setdefault("fcp_pages",        {})      # {PageCode: ticked}; a page not in it is ticked
+st.session_state.setdefault("fcp_save_dir",     "")
+st.session_state.setdefault("fcp_confirm_step", "idle")  # idle | confirm | processing | pdf_processing
+st.session_state.setdefault("fcp_run_status",   "idle")  # idle | success | error
+st.session_state.setdefault("fcp_run_msg",      "")
+st.session_state.setdefault("fcp_result",       None)    # {"xlsx", "pdf"} of the last build
+st.session_state.setdefault("fcp_pdf_status",   "idle")  # idle | success | error
+
 # ─── Small & Middle Market session state ───────────────────────────────────
 st.session_state.setdefault("file_SM",          None)
 st.session_state.setdefault("file_MM",          None)
@@ -248,6 +261,7 @@ LOB_NAV = [("Business Auto","🚗"),
     ("Farm Auto",         "🚜"),
     ("Business Owners Policy", "🏢"),
     ("Commercial Property", "🏬"),
+    ("Farm Commercial Property", "🌾"),
     ("General Liability", "⚖️"),
     ("Property",          "🏠"),
 ]
@@ -825,7 +839,8 @@ with st.sidebar:
         }}
 
         var txt = lbl.innerText || lbl.textContent || '';
-        if (txt.indexOf(active) !== -1) {{
+        // exact name (icon removed): "Farm Commercial Property" also contains "Commercial Property"
+        if (txt.trim().replace(/^\S+\s+/, '') === active) {{
           lbl.style.setProperty('background', 'linear-gradient(90deg,#1A5DAB 0%,#0D3F7A 100%)', 'important');
           lbl.style.setProperty('color', '#FFFFFF', 'important');
           lbl.style.setProperty('font-weight', '700', 'important');
@@ -871,7 +886,8 @@ with st.sidebar:
           el = el.parentElement;
         }}
         var txt = lbl.innerText || lbl.textContent || '';
-        if (txt.indexOf(active) !== -1) {{
+        // exact name (icon removed): "Farm Commercial Property" also contains "Commercial Property"
+        if (txt.trim().replace(/^\S+\s+/, '') === active) {{
           lbl.style.setProperty('background', 'linear-gradient(90deg,#1A5DAB 0%,#0D3F7A 100%)', 'important');
           lbl.style.setProperty('color', '#FFFFFF', 'important');
           lbl.style.setProperty('font-weight', '700', 'important');
@@ -922,8 +938,10 @@ active_lob  = st.session_state.lob
 active_tool = st.session_state.active_tool
 if active_tool != "pdf_converter":
     st.session_state._pdf_on_page = False      # Excel to PDF puts its options back on return
+if active_tool in _SERVICE_TOOLS or active_lob != "Farm Commercial Property":
+    st.session_state._fcp_on_page = False      # Farm CP puts its tick boxes back on return
 
-LOB_ICONS = {"Business Auto":"🚗","General Liability":"⚖️","Farm Auto":"🚜","Property":"🏠","Business Owners Policy":"🏢","Commercial Property":"🏬"}
+LOB_ICONS = {"Business Auto":"🚗","General Liability":"⚖️","Farm Auto":"🚜","Property":"🏠","Business Owners Policy":"🏢","Commercial Property":"🏬","Farm Commercial Property":"🌾"}
 LOB_SUBS  = {
     "Business Auto":     "Upload proposed ratebooks &nbsp;&middot;&nbsp; Configure options &nbsp;&middot;&nbsp; Generate output",
     "General Liability": "General Liability rate page configuration",
@@ -931,6 +949,7 @@ LOB_SUBS  = {
     "Property":          "Property rate page configuration",
     "Business Owners Policy": "All Programs rate page configuration",
     "Commercial Property": "Upload ratebooks &nbsp;&middot;&nbsp; Choose Small / Middle Market contents &nbsp;&middot;&nbsp; Generate output",
+    "Farm Commercial Property": "Upload the NWAG ratebook &nbsp;&middot;&nbsp; Choose rate pages &nbsp;&middot;&nbsp; Generate output",
 }
 
 if active_tool == "comparator":
@@ -1000,14 +1019,16 @@ else:
         <p style="font-size:13px;color:#6B7A9E;margin:0;">{LOB_SUBS[active_lob]}</p>
         """, unsafe_allow_html=True)
     with h2:
-        if active_lob in ("Business Auto", "Farm Auto", "Commercial Property"):
+        if active_lob in ("Business Auto", "Farm Auto", "Commercial Property", "Farm Commercial Property"):
             if active_lob == "Farm Auto":
                 nr = n_fa_req()
             elif active_lob == "Commercial Property":
                 nr = sum(1 for v in {**(st.session_state.cp_sm_files if st.session_state.cp_mode == "small_market" else st.session_state.cp_files), **st.session_state.cp_terr_files}.values() if "error" not in v)
+            elif active_lob == "Farm Commercial Property":
+                nr = int(st.session_state.fcp_file is not None)
             else:
                 nr = n_req()
-            tot = 8 if active_lob == "Commercial Property" else len(REQUIRED); pct = int(nr/tot*100)
+            tot = {"Commercial Property": 8, "Farm Commercial Property": 1}.get(active_lob, len(REQUIRED)); pct = int(nr/tot*100)
             fg = "#196B38" if nr == tot else "#1A5DAB"
             st.markdown(f"""
             <div style="text-align:right;padding-top:4px;">
@@ -3422,6 +3443,242 @@ elif active_lob == "Commercial Property":
                                    file_name=Path(res["path"]).name, key="cp_hex_download_btn", use_container_width=True)
             elif st.session_state.cp_hex_status == "error":
                 spacer(10); st.error(st.session_state.cp_hex_msg)
+
+
+# ─── FARM COMMERCIAL PROPERTY (Farm CP) ───────────────────────────────────────
+# One upload (the NWAG ratebook). The rate pages, and what each one shows, come
+# from FCP/FCP Input File.xlsx; the engine is FCP/FCPRates.py (see FCP/FCPRatePages.py).
+elif active_lob == "Farm Commercial Property":
+
+    import html as _html
+    from FCP.fcp_config import load_fcp_config
+    from FCP.FCPRatePages import inspect_ratebook as fcp_inspect
+
+    def fcp_rdy(ok, title, sub):
+        d = "dot-ok" if ok else "dot-wait"; i = "&#10003;" if ok else "&#9675;"
+        return f'<div class="rdy-row"><div class="rdy-dot {d}">{i}</div><div><div class="rdy-title">{title}</div><div class="rdy-sub">{sub}</div></div></div>'
+
+    try:
+        fcp_cfg, fcp_cfg_err = load_fcp_config(), ""
+    except Exception as e:                      # a mistake in the Input File: say what and where
+        fcp_cfg, fcp_cfg_err = None, str(e)
+
+    if fcp_cfg is None:
+        st.markdown(f'<div class="warn-box"><div class="wb-head"><span class="wb-icon">⚠️</span><span class="wb-title">'
+                    f'The FCP Input File needs fixing</span></div><p class="wb-body">{_html.escape(fcp_cfg_err)}</p>'
+                    f'<p class="wb-body">Fix it in <code>FCP/FCP Input File.xlsx</code>, save, and this page reloads it.</p></div>',
+                    unsafe_allow_html=True)
+        if st.button("Check the Input File again", key="fcp_cfg_retry"):
+            st.rerun()
+    else:
+        fcp_pages = st.session_state.fcp_pages
+        fcp_file = st.session_state.fcp_file
+        # Coming from another page: Streamlit has dropped the widgets' state, so put it back
+        # from fcp_pages / forget the uploader's last state. While on the page the widgets keep it.
+        fcp_arriving = not st.session_state.get("_fcp_on_page")
+        st.session_state._fcp_on_page = True
+        if fcp_arriving:
+            st.session_state._fcp_up_had_file = False
+
+        # ── Rate pages to build (one tick box per page in the Input File) ──────
+        st.markdown('<div class="sec-label">&#128209; &nbsp;Rate Pages to Build</div>', unsafe_allow_html=True)
+        with st.container(border=True):
+            per_row = 3
+            for start in range(0, len(fcp_cfg.pages), per_row):
+                cols = st.columns(per_row)
+                for col, page in zip(cols, fcp_cfg.pages[start:start + per_row]):
+                    with col:
+                        wkey = f"fcp_w_{page.code}"
+                        if fcp_arriving or wkey not in st.session_state:
+                            st.session_state[wkey] = fcp_pages.get(page.code, True)   # ticked unless unticked before
+                        fcp_pages[page.code] = st.checkbox(
+                            page.tab, key=wkey,
+                            help=f"{page.title} · {page.subtitle} — from the ratebook's '{page.ratebook_sheet}' sheet")
+            st.markdown('<p class="f-hint" style="margin:2px 0 0;">The pages, their titles and the ratebook sheet and '
+                        'columns each one shows are set in <code>FCP/FCP Input File.xlsx</code>.</p>', unsafe_allow_html=True)
+        chosen = [p for p in fcp_cfg.pages if fcp_pages.get(p.code, True)]
+        spacer(16)
+
+        L, R = st.columns([13, 7], gap="large")
+
+        # ── Ratebook upload ───────────────────────────────────────────────────
+        with L:
+            st.markdown('<div class="sec-label">&#128194; &nbsp;Proposed Ratebook</div>', unsafe_allow_html=True)
+            st.markdown('<p class="f-hint">Only one file is needed: the <b>NWAG</b> (Nationwide Agribusiness) '
+                        'Farm Commercial Property ratebook. The state and effective date are read from it.</p>',
+                        unsafe_allow_html=True)
+            up = st.file_uploader("Select the NWAG ratebook", type=["xlsx", "xlsm", "xls"], accept_multiple_files=False,
+                                  key=f"fcp_up_{st.session_state.fcp_upload_reset}")
+            if up is not None and (fcp_file is None or fcp_file.get("id") != up.file_id):
+                with st.spinner("Reading the ratebook…"):
+                    data = up.getvalue()
+                    fcp_file = {"name": up.name, "bytes": data, "id": up.file_id, "info": fcp_inspect(data)}
+                st.session_state.fcp_file = fcp_file
+                st.session_state.fcp_run_status = "idle"
+            elif up is None and st.session_state.get("_fcp_up_had_file") and fcp_file:
+                # The uploader showed the file last run and is empty now: its ✕ was clicked.
+                st.session_state.fcp_file = fcp_file = None
+                st.session_state.fcp_run_status = "idle"
+            st.session_state._fcp_up_had_file = up is not None
+            if fcp_file:       # the uploader forgets its file when the page is left; this line does not
+                st.markdown(f'<div style="font-size:12px;color:#1a7f37;margin:-4px 0 2px 2px;">&#10003;&nbsp; '
+                            f'{_html.escape(fcp_file["name"])}</div>', unsafe_allow_html=True)
+
+            # What was found in it, and what is missing for the chosen pages
+            info = fcp_file["info"] if fcp_file else None
+            missing = {p.tab: p.ratebook_sheet for p in chosen
+                       if info and not info["error"] and p.ratebook_sheet not in info["sheets"]}
+            if fcp_file is None:
+                row = ('arow-empty', 'Not uploaded', 'astat-empty', '—', 'afile')
+            elif info["error"]:
+                row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])} — {_html.escape(info["error"])}',
+                       'astat-err', '&#10005;', 'afile afile-err')
+            elif missing:
+                row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])} — no ' + ", no ".join(
+                           f"'{_html.escape(s)}' sheet (for {_html.escape(t)})" for t, s in missing.items()),
+                       'astat-err', '&#10005;', 'afile afile-err')
+            else:
+                row = ('arow-ok', f'{_html.escape(fcp_file["name"])} &nbsp;&middot;&nbsp; {_html.escape(info["state"])} '
+                                  f'&middot; effective {info["effective"]}', 'astat-ok', '&#10003;', 'afile afile-assigned')
+            st.markdown(f'<div class="assign-wrap"><div class="assign-hdr"><span>File Assignment</span>'
+                        f'<span>{1 if fcp_file else 0} of 1 uploaded</span></div>'
+                        f'<div class="arow {row[0]}"><span class="aco">NWAG ratebook <span class="ab-req">Required</span></span>'
+                        f'<span class="{row[4]}">{row[1]}</span><span class="astat {row[2]}">{row[3]}</span></div></div>',
+                        unsafe_allow_html=True)
+
+            if fcp_file:
+                spacer(8)
+                _, clr = st.columns([5, 1])
+                with clr:
+                    if st.button("Clear", type="secondary", key="fcp_clear_btn"):
+                        st.session_state.fcp_file = None
+                        st.session_state.fcp_upload_reset += 1
+                        st.session_state.fcp_run_status = "idle"
+                        st.rerun()
+
+        # ── Configuration / readiness / run ───────────────────────────────────
+        with R:
+            st.markdown('<div class="sec-label">&#9881; &nbsp;Configuration</div>', unsafe_allow_html=True)
+            st.markdown('<p class="f-label">&#128193; &nbsp;Save Location</p>', unsafe_allow_html=True)
+            typed = st.text_input("fcp_save_path", value=st.session_state.fcp_save_dir,
+                                  placeholder="Paste path or click Browse", label_visibility="collapsed")
+            if typed != st.session_state.fcp_save_dir:
+                st.session_state.fcp_save_dir = typed.strip().strip('"')
+            if st.button("Browse", key="fcp_browse"):
+                folder = browse_folder()
+                if folder: st.session_state.fcp_save_dir = folder; st.rerun()
+            sdv = st.session_state.fcp_save_dir
+            if sdv:
+                st.markdown(f'<p class="f-ok">&#10003; &nbsp;{_html.escape(("…"+sdv[-38:]) if len(sdv)>40 else sdv)}</p>', unsafe_allow_html=True)
+            else:
+                st.markdown('<p class="f-hint">Browse your device or paste the full folder path</p>', unsafe_allow_html=True)
+            spacer(6)
+
+            rb_ok = bool(fcp_file) and not info["error"] and not missing
+            if not fcp_file:
+                rb_sub = "Not uploaded"
+            elif info["error"]:
+                rb_sub = "Can't be used — see File Assignment"
+            elif missing:
+                rb_sub = "Missing a sheet — see File Assignment"
+            else:
+                rb_sub = f'{_html.escape(info["state"])} ({info["state_abb"]}) &middot; effective {info["effective"]}'
+            checks = [
+                (bool(chosen), f'Rate Pages Selected &nbsp;<span style="font-size:10px;color:#6B7A9E;font-weight:400;">'
+                               f'{len(chosen)}/{len(fcp_cfg.pages)}</span>',
+                 _html.escape(", ".join(p.tab for p in chosen)) or "Not yet selected", "rate page selection"),
+                (rb_ok, "NWAG ratebook", rb_sub, "NWAG ratebook"),
+                (bool(sdv), "Save location", _html.escape(("…"+sdv[-36:]) if len(sdv)>38 else sdv) if sdv else "Not yet selected",
+                 "save location"),
+            ]
+            st.markdown('<div class="sec-label">&#128203; &nbsp;Readiness</div>', unsafe_allow_html=True)
+            st.markdown('<div class="rdy-card">' + "".join(fcp_rdy(ok, t, s) for ok, t, s, _ in checks) + '</div>',
+                        unsafe_allow_html=True)
+            blockers = [b for ok, _, _, b in checks if not ok]
+
+            step = st.session_state.fcp_confirm_step
+            if step == "idle":
+                if not blockers:
+                    st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
+                    if st.button("Create Rate Pages", key="fcp_run_btn", use_container_width=True):
+                        st.session_state.fcp_confirm_step = "confirm"; st.session_state.fcp_run_status = "idle"; st.rerun()
+                    st.markdown('</div>', unsafe_allow_html=True)
+                else:
+                    st.markdown('<div class="btn-wait">', unsafe_allow_html=True)
+                    st.button(f"Waiting — {', '.join(blockers)}", key="fcp_run_btn_dis", use_container_width=True, disabled=True)
+                    st.markdown('</div>', unsafe_allow_html=True)
+
+            elif step == "confirm":
+                st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
+                st.button("Create Rate Pages", key="fcp_run_btn_cfm", use_container_width=True, disabled=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+                st.markdown('<div class="warn-box"><div class="wb-head"><span class="wb-icon">⚠️</span><span class="wb-title">Close &amp; save all open Excel files</span></div><p class="wb-body">The builder needs exclusive access to the workbooks. Please save and close any open <code>.xlsx</code> / <code>.xlsm</code> files before proceeding.</p></div>', unsafe_allow_html=True)
+                spacer(8)
+                bc1, bc2 = st.columns(2)
+                with bc1:
+                    if st.button("Cancel", key="fcp_cancel_btn", use_container_width=True, type="secondary"):
+                        st.session_state.fcp_confirm_step = "idle"; st.rerun()
+                with bc2:
+                    if st.button("Proceed", key="fcp_proceed_btn", use_container_width=True, type="primary"):
+                        st.session_state.fcp_confirm_step = "processing"; st.rerun()
+
+            elif step == "processing":
+                st.markdown('<div class="btn-wait">', unsafe_allow_html=True)
+                st.button("Processing Excel...", key="fcp_run_btn_proc", use_container_width=True, disabled=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+                loader_ph = st.empty()
+                def fcp_progress(msg):
+                    loader_ph.markdown(f'<div class="inline-loader"><div class="spin-ring"></div><div><div class="loader-label">Creating Excel rate pages…</div><div class="loader-sub">{_html.escape(msg)}</div></div></div>', unsafe_allow_html=True)
+                fcp_progress("Please wait while the workbook is processed.")
+                from FCP.FCPRatePages import run as run_fcp_rate_pages
+                try:
+                    st.session_state.fcp_result = run_fcp_rate_pages(
+                        folder_selected=st.session_state.fcp_save_dir,
+                        nwag_ratebook=fcp_file["bytes"] if fcp_file else None,
+                        pages=[p.code for p in chosen],
+                        progress_callback=fcp_progress)
+                    st.session_state.fcp_run_status = "success"; st.session_state.fcp_pdf_status = "idle"
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    st.session_state.fcp_run_status = "error"; st.session_state.fcp_run_msg = str(e)
+                st.session_state.fcp_confirm_step = "idle"; st.rerun()
+
+            elif step == "pdf_processing":
+                st.markdown('<div class="btn-wait">', unsafe_allow_html=True)
+                st.button("Generating PDF...", key="fcp_pdf_btn_proc", use_container_width=True, disabled=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+                loader_ph2 = st.empty()
+                def fcp_pdf_progress(msg):
+                    loader_ph2.markdown(f'<div class="inline-loader"><div class="spin-ring"></div><div><div class="loader-label">Converting to PDF…</div><div class="loader-sub">{_html.escape(msg)}</div></div></div>', unsafe_allow_html=True)
+                from FCP.FCPRatePages import generate_pdf_only as fcp_generate_pdf_only
+                try:
+                    res = st.session_state.fcp_result
+                    fcp_pdf_progress(Path(res["xlsx"]).name)
+                    fcp_generate_pdf_only(res["xlsx"], res["pdf"], progress_callback=fcp_pdf_progress)
+                    st.session_state.fcp_pdf_status = "success"
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    st.session_state.fcp_pdf_status = "error"; st.session_state.fcp_run_msg = str(e)
+                st.session_state.fcp_confirm_step = "idle"; st.rerun()
+
+            if st.session_state.fcp_run_status == "success" and st.session_state.fcp_result:
+                res = st.session_state.fcp_result
+                spacer(10)
+                st.success(f"&#10003;  Excel created: {Path(res['xlsx']).name}")
+                if st.session_state.fcp_pdf_status != "success":
+                    st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
+                    if st.button("Generate PDF Document", key="fcp_gen_pdf_btn", use_container_width=True):
+                        st.session_state.fcp_confirm_step = "pdf_processing"; st.rerun()
+                    st.markdown('</div>', unsafe_allow_html=True)
+                    if st.session_state.fcp_pdf_status == "error":
+                        st.error(f"PDF Error: {st.session_state.fcp_run_msg}")
+                else:
+                    st.success(f"&#10003;  PDF created: {Path(res['pdf']).name}")
+            elif st.session_state.fcp_run_status == "error":
+                spacer(10); st.error(st.session_state.fcp_run_msg)
+
+            spacer(24)
+            st.markdown('<div style="padding-top:14px;border-top:1px solid var(--border);"><p style="font-size:10px;color:#8892A4;letter-spacing:0.8px;text-transform:uppercase;text-align:center;margin:0;line-height:1.9;">Nationwide Insurance &nbsp;&middot;&nbsp; Farm CP Analytics Division<br>Internal Use Only</p></div>', unsafe_allow_html=True)
 
 
 # ─── OTHER LOBs ───────────────────────────────────────────────────────────────

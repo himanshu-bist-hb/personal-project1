@@ -196,6 +196,16 @@ BOP_EQ_TERRITORY_DEFS_DIR = Path(
 
 
 # ===========================================================================
+#  FARM CP (FARM COMMERCIAL PROPERTY)
+#  Everything a non-technical person might change (fonts, margins, header /
+#  footer text, which rate pages there are, which ratebook sheet and columns
+#  each one shows) lives in FCP_INPUT_FILE, not here: see FCP/fcp_config.py.
+# ===========================================================================
+
+FCP_INPUT_FILE: str = "FCP/FCP Input File.xlsx"
+
+
+# ===========================================================================
 #  CP (COMMERCIAL PROPERTY)
 # ===========================================================================
 

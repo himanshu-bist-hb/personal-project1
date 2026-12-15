@@ -43,12 +43,12 @@ from . import ExcelSettingsBOP
 from .bop_config import is_no_hab_state
 
 
-COMPANY_DEVIATION_TABLE = "Company Deviation Factor_Ext"
+COMPANY_DEVIATION_TABLE = "CompanyDeviationFactor_Ext"
 
 
 def clean_company_deviation(df):
     """
-    Turn the raw "Company Deviation Factor_Ext" ratebook table into the
+    Turn the raw "CompanyDeviationFactor_Ext" ratebook table into the
     2-column "Underwriting Company Name" / "Company Deviation Factor" table,
     sorted alphabetically by company name. That is the Small Market footer's
     company order; Rating Plans Table 96.C re-sorts it by factor, highest

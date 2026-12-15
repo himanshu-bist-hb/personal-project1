@@ -49,7 +49,7 @@ _WIDE_PERIL_HEADER_MIN_PX = 75
 
 # Small Market context. Small Market has no per-company ratebooks (just
 # SM -> ATA -> CW), so its footer lists the underwriting companies named in
-# the ratebook's "Company Deviation Factor_Ext" sheet instead of rateTables
+# the ratebook's "CompanyDeviationFactor_Ext" sheet instead of rateTables
 # keys, and its single merged base-rate sheet is titled "Small Market" rather
 # than after NGIC. Set by BOPRatePages.run() for the duration of a Small
 # Market build and always cleared afterwards (see set_small_market_context).

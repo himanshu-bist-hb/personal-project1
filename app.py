@@ -238,6 +238,7 @@ st.session_state.setdefault("cmp_tracked_scope",       None)
 st.session_state.setdefault("cmp_mass_results",        None)
 st.session_state.setdefault("cmp_mass_zip_bytes",      None)
 st.session_state.setdefault("cmp_mass_file_ids",       (None, None))
+st.session_state.setdefault("cmp_mass_pairs_key",      None)
 st.session_state.setdefault("cmp_mass_fmt",            None)
 st.session_state.setdefault("cmp_mass_scope",          None)
 st.session_state.setdefault("cmp_mass_save_dir",       None)
@@ -3454,6 +3455,7 @@ elif active_lob == "Farm Commercial Property":
     import html as _html
     from FCP.fcp_config import load_fcp_config
     from FCP.FCPRatePages import inspect_ratebook as fcp_inspect
+    from FCP.FCPRates import missing_sheets as fcp_missing_sheets
 
     def fcp_rdy(ok, title, sub):
         d = "dot-ok" if ok else "dot-wait"; i = "&#10003;" if ok else "&#9675;"
@@ -3508,8 +3510,8 @@ elif active_lob == "Farm Commercial Property":
 
             # What was found in it, and what is missing for the chosen pages
             info = fcp_file["info"] if fcp_file else None
-            missing = {p.tab: p.ratebook_sheet for p in chosen
-                       if info and not info["error"] and p.ratebook_sheet not in info["sheets"]}
+            # (page tab, sheet) pairs: a page may read several sheets (IRPM: one per line)
+            missing = fcp_missing_sheets(info["sheets"], chosen) if info and not info["error"] else []
             if fcp_file is None:
                 row = ('arow-empty', 'Not uploaded', 'astat-empty', '—', 'afile')
             elif info["error"]:
@@ -3517,7 +3519,7 @@ elif active_lob == "Farm Commercial Property":
                        'astat-err', '&#10005;', 'afile afile-err')
             elif missing:
                 row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])} — no ' + ", no ".join(
-                           f"'{_html.escape(s)}' sheet (for {_html.escape(t)})" for t, s in missing.items()),
+                           f"'{_html.escape(s)}' sheet (for {_html.escape(t)})" for t, s in missing),
                        'astat-err', '&#10005;', 'afile afile-err')
             else:
                 row = ('arow-ok', f'{_html.escape(fcp_file["name"])} &nbsp;&middot;&nbsp; {_html.escape(info["state"])} '
@@ -3644,6 +3646,9 @@ elif active_lob == "Farm Commercial Property":
                 res = st.session_state.fcp_result
                 spacer(10)
                 st.success(f"&#10003;  Excel created: {Path(res['xlsx']).name}")
+                # What the build left out or rounded (from the Input File's settings): worth a look before filing
+                for n in res.get("notes", []):
+                    (st.warning if n["level"] == "warning" else st.info)(n["text"])
                 if st.session_state.fcp_pdf_status != "success":
                     st.markdown('<div class="btn-ready">', unsafe_allow_html=True)
                     if st.button("Generate PDF Document", key="fcp_gen_pdf_btn", use_container_width=True):
@@ -3679,7 +3684,7 @@ elif active_tool not in _SERVICE_TOOLS:
 # ─── TRACKED PAGES COMPARATOR — helper functions ──────────────────────────────
 
 # Shown under the Generate buttons, so it is easy to see which version is running.
-_CMP_ENGINE_VERSION = "v8 (10-Dec-2026)"
+_CMP_ENGINE_VERSION = "v9 (15-Dec-2026)"
 try:    # changes whenever app.py changes: results made by older code are not offered again
     _CMP_ENGINE_ID = hashlib.sha1(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:7]
 except Exception:
@@ -3754,21 +3759,6 @@ def _cmp_compare_dataframes(old_df: pd.DataFrame, new_df: pd.DataFrame):
         "total_rows":nr,"total_cols":nc,"added_rows":added_rows,
         "deleted_rows":deleted_rows,"changed_rows":changed_rows,"changed_cells":changed_cells,
     }
-
-_CMP_DATE_RE = re.compile(r"\b\d{2}-\d{2}-\d{4}\b")
-
-def _cmp_base_name(filename: str) -> str:
-    stem    = os.path.splitext(filename)[0]
-    cleaned = _CMP_DATE_RE.sub("", stem)
-    return re.sub(r"[\s_\-]+"," ", cleaned).strip().lower()
-
-def _cmp_match_pairs(current_files, proposed_files):
-    cur_map:  Dict[str, object] = {_cmp_base_name(f.name): f for f in current_files}
-    prop_map: Dict[str, object] = {_cmp_base_name(f.name): f for f in proposed_files}
-    matched            = [(cur_map[k], prop_map[k]) for k in cur_map if k in prop_map]
-    unmatched_current  = [cur_map[k]  for k in cur_map  if k not in prop_map]
-    unmatched_proposed = [prop_map[k] for k in prop_map if k not in cur_map]
-    return matched, unmatched_current, unmatched_proposed
 
 def _cmp_is_index(name) -> bool:
     return str(name).strip().lower() == "index"
@@ -4790,6 +4780,8 @@ def _cmp_process_file_pair(old_f, new_f, fmt, changed_only=False):
 
 # ─── TRACKED PAGES COMPARATOR — UI ────────────────────────────────────────────
 if active_tool == "comparator":
+    from TrackedPages.match_board import review_matches
+
     _tab_ind, _tab_mass = st.tabs(["📄  Individual Pages", "📁  Mass Processing"])
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -5063,6 +5055,14 @@ if active_tool == "comparator":
                                          help="Select multiple files — hold Ctrl and click, or Ctrl+A to select all")
             if mass_prop: st.caption(f"✅ {len(mass_prop)} file(s) selected")
 
+        # Pairs by the closest name, and the board to correct them (TrackedPages/)
+        _matches = matched_pairs = None
+        if mass_cur and mass_prop:
+            spacer(8)
+            st.markdown('<div class="sec-label">&#128279; &nbsp;Review File Matches</div>', unsafe_allow_html=True)
+            _matches = review_matches(mass_cur, mass_prop, key="cmp_mass_board")
+            matched_pairs = _matches.pairs
+
         spacer(8)
         st.markdown('<div class="sec-label">&#9881; &nbsp;Output &amp; Format</div>', unsafe_allow_html=True)
         st.markdown('<p class="f-label">&#128193; &nbsp;Output Save Location</p>', unsafe_allow_html=True)
@@ -5108,7 +5108,7 @@ if active_tool == "comparator":
             spacer(20)
             _mass_gen = st.button("⚙️  Generate All Tracked Pages", type="primary",
                                   use_container_width=True, key="cmp_mass_generate_btn",
-                                  disabled=not (mass_cur and mass_prop))
+                                  disabled=not matched_pairs)
             st.markdown(f'<p class="f-hint" style="text-align:center;">Engine {_CMP_ENGINE_VERSION} &middot; build {_CMP_ENGINE_ID}</p>', unsafe_allow_html=True)
 
         if not mass_cur or not mass_prop:
@@ -5119,7 +5119,9 @@ if active_tool == "comparator":
               <ol>
                 <li>Click <em>Current Pages</em> and select all current Excel files at once (hold <strong>Ctrl</strong> or <strong>Ctrl+A</strong>).</li>
                 <li>Do the same for <em>Proposed Pages</em>.</li>
-                <li>Files are matched automatically — only the <strong>date portion</strong> (DD-MM-YYYY) may differ in the filename.</li>
+                <li>Each current file is matched to the proposed file with the <strong>closest name</strong>. The names do not need
+                    to follow any format: <em>KS 04-01-2026 BOP Retail Rate Pages</em> matches <em>Kansas_Businessowners-Retail_v2</em>.</li>
+                <li>Check the matches under <strong>Review File Matches</strong>. If one is wrong, <strong>drag the file</strong> onto the row where it belongs.</li>
                 <li>Set an <strong>Output Save Location</strong> (optional) — files are also available as a ZIP download.</li>
                 <li>Choose the pages to include: <strong>Changed pages only</strong> (default — just the new, deleted
                     and changed pages, with an Index of those pages) or <strong>Entire rate pages</strong> (every page, full Index).</li>
@@ -5138,24 +5140,10 @@ if active_tool == "comparator":
                 st.session_state.cmp_mass_fmt       = None
                 st.session_state.cmp_mass_scope     = None
 
-            matched_pairs, unmatched_cur, unmatched_prop = _cmp_match_pairs(mass_cur, mass_prop)
-            spacer(8)
-            mc_a, mc_b, mc_c = st.columns(3)
-            mc_a.metric("Matched pairs",        len(matched_pairs))
-            mc_b.metric("Unmatched — Current",  len(unmatched_cur))
-            mc_c.metric("Unmatched — Proposed", len(unmatched_prop))
-
-            if unmatched_cur or unmatched_prop:
-                with st.expander("&#9888;&nbsp; Unmatched files (will be skipped)"):
-                    if unmatched_cur:
-                        st.markdown("**No match in Proposed Pages:**")
-                        for f in unmatched_cur: st.markdown(f"&nbsp;&nbsp;• `{f.name}`")
-                    if unmatched_prop:
-                        st.markdown("**No match in Current Pages:**")
-                        for f in unmatched_prop: st.markdown(f"&nbsp;&nbsp;• `{f.name}`")
-
             if not matched_pairs:
-                st.warning("No matching file pairs found. Check that filenames match (aside from the date portion).")
+                spacer(8)
+                st.warning("No files are paired yet. Under **Review File Matches**, drag a file onto the row of the "
+                           "file it should be compared with.", icon="⚠️")
             else:
                 if _mass_gen:
                     _mfmt   = st.session_state.get("cmp_mass_fmt_radio","Inline Diff")
@@ -5168,6 +5156,7 @@ if active_tool == "comparator":
                         except Exception as _me: st.error(f"Could not create output folder: {_me}"); _disk_dir = None
 
                     mass_results_list = []; zip_buf = io.BytesIO(); total_pairs = len(matched_pairs); n_written = 0
+                    _used_names: Set[str] = set()
                     with st.status(f"&#9881; Generating {total_pairs} Tracked Page(s)…", expanded=True) as _status:
                         prog = st.progress(0, text="Initialising…")
                         with zipfile.ZipFile(zip_buf,"w",compression=zipfile.ZIP_DEFLATED) as zf:
@@ -5178,7 +5167,10 @@ if active_tool == "comparator":
                                 mass_results_list.append(stats)
                                 if tracked_bytes:
                                     stem = os.path.splitext(prop_f.name)[0]
-                                    out_fname = f"{stem} - TRACKED PAGES.xlsx"
+                                    out_fname = f"{stem} - TRACKED PAGES.xlsx"; _copy_no = 2
+                                    while out_fname.lower() in _used_names:     # two proposed files with the same name
+                                        out_fname = f"{stem} ({_copy_no}) - TRACKED PAGES.xlsx"; _copy_no += 1
+                                    _used_names.add(out_fname.lower())
                                     zf.writestr(out_fname, tracked_bytes); n_written += 1
                                     if _disk_dir:
                                         try:
@@ -5195,12 +5187,16 @@ if active_tool == "comparator":
                     st.session_state.cmp_mass_fmt       = _mfmt
                     st.session_state.cmp_mass_scope     = _mscope
                     st.session_state.cmp_mass_file_ids  = _mass_fids
+                    st.session_state.cmp_mass_pairs_key = _matches.key
                     st.session_state.cmp_mass_save_dir  = _disk_dir
 
                 _mr = st.session_state.cmp_mass_results
                 if _mr is None:
                     spacer(8)
-                    st.info(f"**{len(matched_pairs)} pair(s)** ready. Choose a format and the pages to include, then click **⚙️ Generate All Tracked Pages** to start.", icon="ℹ️")
+                    _n_left = len(_matches.unpaired_current) + len(_matches.unpaired_proposed)
+                    st.info(f"**{len(matched_pairs)} pair(s)** ready"
+                            + (f", and {_n_left} file(s) not paired will be skipped" if _n_left else "")
+                            + ". Choose a format and the pages to include, then click **⚙️ Generate All Tracked Pages** to start.", icon="ℹ️")
                 else:
                     ok_results  = [r for r in _mr if not r.get("error")]
                     err_results = [r for r in _mr if r.get("error")]
@@ -5218,6 +5214,9 @@ if active_tool == "comparator":
 
                     spacer(12)
                     st.markdown('<div class="sec-label">&#128200; &nbsp;Batch Summary</div>', unsafe_allow_html=True)
+                    if st.session_state.cmp_mass_pairs_key != _matches.key:
+                        st.warning("The file matches were changed after these results were made. Click "
+                                   "**⚙️ Generate All Tracked Pages** again to use the matches now shown above.", icon="⚠️")
                     if (st.session_state.get("cmp_mass_fmt_radio", _mfmt_label) != _mfmt_label
                             or st.session_state.get("cmp_mass_scope_radio", _mscope_label) != _mscope_label):
                         st.warning(f"These results were made with **{_mfmt_label}** · **{_mscope_label}**. Click "

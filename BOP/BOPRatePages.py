@@ -158,7 +158,7 @@ def _merge_small_market(sm_tables, ata_tables):
 
 def _small_market_footer_names(rate_tables) -> List[str]:
     """Company names for the Small Market footer: every company in the
-    "Company Deviation Factor_Ext" table, same hierarchy as the Rating Plans
+    "CompanyDeviationFactor_Ext" table, same hierarchy as the Rating Plans
     Table 96.C but listed alphabetically (Table 96.C itself is sorted by
     factor, highest first)."""
     for source in ("NGIC", "CW"):
@@ -219,7 +219,7 @@ def _run_impl(
             given, the NGIC/MM/NACO/NAFF/NICOF/HICNJ ratebooks are ignored
             and tables are looked up Small Market -> Applies to All (ATA,
             required) -> Countrywide. Footers list the companies in the
-            "Company Deviation Factor_Ext" sheet and Rating Plans gains
+            "CompanyDeviationFactor_Ext" sheet and Rating Plans gains
             Table 96.C (the company deviation factors).
 
     Returns:

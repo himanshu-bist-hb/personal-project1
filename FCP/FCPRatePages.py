@@ -60,7 +60,10 @@ def run(folder_selected: str, nwag_ratebook, pages: Optional[Iterable[str]] = No
     Build the Farm CP rate pages from the NWAG ratebook and save them in folder_selected.
 
     pages: the PageCodes to build (from the FCP Input File); None builds every page.
-    Returns {"xlsx": saved workbook, "pdf": where generate_pdf_only() should write the PDF}.
+    Returns {"xlsx": saved workbook, "pdf": where generate_pdf_only() should write the PDF,
+             "notes": [{"level": "info"|"warning", "text": ...}] for the app to show
+             (ratebook rows a page left out, values its number format rounds or blows up,
+             values typed on the Input File rather than read from the ratebook)}.
     """
     t0 = time.perf_counter()
     ui_say = progress_callback or (lambda _msg: None)
@@ -86,10 +89,13 @@ def run(folder_selected: str, nwag_ratebook, pages: Optional[Iterable[str]] = No
     missing = FCPRates.missing_sheets(rb, chosen)
     if missing:
         raise ValueError("The NWAG ratebook has no " + "; no ".join(
-            f"'{sheet}' sheet (needed for the {tab} page)" for tab, sheet in missing.items())
+            f"'{sheet}' sheet (needed for the {tab} page)" for tab, sheet in missing)
             + ". Is this the Farm Commercial Property ratebook?")
 
-    book = FCPRates.build_workbook(rb, info, chosen, cfg, progress=say)
+    notes = []
+    book = FCPRates.build_workbook(rb, info, chosen, cfg, progress=say, notes=notes)
+    for n in notes:
+        say(n["text"])
 
     out_dir = Path(folder_selected)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -102,7 +108,7 @@ def run(folder_selected: str, nwag_ratebook, pages: Optional[Iterable[str]] = No
         raise PermissionError(f"Close '{xlsx.name}' in Excel and try again.") from None
     _sanitize_xlsx(str(xlsx))
     say(f"Successfully completed in {time.perf_counter() - t0:0.1f} seconds! 🎉")
-    return {"xlsx": str(xlsx), "pdf": str(out_dir / f"{stem}.pdf")}
+    return {"xlsx": str(xlsx), "pdf": str(out_dir / f"{stem}.pdf"), "notes": notes}
 
 
 def generate_pdf_only(xlsx_path: str, pdf_path: str,

@@ -571,7 +571,16 @@ class Auto:
         ppiTable = None
 
         # loads the sheets which may not exist. Then makes sure the territory column is first in order.
-        def reorder_columns(df):
+        def reorder_columns(df, table_code):
+            # A None header is a column that is not part of the table. The loaders drop empty ones at
+            # the right edge; one still here has a stray value or sits inside the table, so name the
+            # sheet instead of crashing on col.lower() below.
+            blank = [get_column_letter(i + 1) for i, col in enumerate(df.columns) if col is None]
+            if blank:
+                raise ValueError(
+                    f"{company} ratebook, table '{table_code}': column {', '.join(blank)} has no header in "
+                    f"row 12. If it is not part of the table, clear that whole column in the ratebook and run again."
+                )
             first_col = ['Territory']
             last_cols = [col for col in df.columns if ('premium' in col.lower())]
             middle_cols = [col for col in df.columns if (col not in first_col + last_cols)]
@@ -580,7 +589,7 @@ class Auto:
         try:
             LIAB_RATE_BOOK_SHEET_NAME = mappers['csl']["sheet"].values[0]
             liabTable = pd.DataFrame(self.rateTables[company][LIAB_RATE_BOOK_SHEET_NAME][1:], index=None, columns=self.rateTables[company][LIAB_RATE_BOOK_SHEET_NAME][0])
-            liabTable = reorder_columns(liabTable).dropna()
+            liabTable = reorder_columns(liabTable, LIAB_RATE_BOOK_SHEET_NAME).dropna()
         except (KeyError, IndexError) as e:
             # traceback.print_exc()
             message = f"{rate_type} Liability base rates have failed."
@@ -590,7 +599,7 @@ class Auto:
         try:
             OTC_RATE_BOOK_SHEET_NAME = mappers["otc"]['sheet'].values[0]
             otcTable = pd.DataFrame(self.rateTables[company][OTC_RATE_BOOK_SHEET_NAME][1:], index=None, columns=self.rateTables[company][OTC_RATE_BOOK_SHEET_NAME][0])
-            otcTable = reorder_columns(otcTable).dropna()
+            otcTable = reorder_columns(otcTable, OTC_RATE_BOOK_SHEET_NAME).dropna()
         except (KeyError, IndexError) as e:
             # traceback.print_exc()
             warnings.warn(f"{rate_type} OTC base rates have failed.", OTCWarning)
@@ -599,7 +608,7 @@ class Auto:
         try:
             COLL_RATE_BOOK_SHEET_NAME = mappers["coll"]['sheet'].values[0]
             collTable = pd.DataFrame(self.rateTables[company][COLL_RATE_BOOK_SHEET_NAME][1:], index=None, columns=self.rateTables[company][COLL_RATE_BOOK_SHEET_NAME][0])
-            collTable = reorder_columns(collTable).dropna()
+            collTable = reorder_columns(collTable, COLL_RATE_BOOK_SHEET_NAME).dropna()
 
         except (KeyError, IndexError) as e:
             # traceback.print_exc()
@@ -609,7 +618,7 @@ class Auto:
         try:
             PIP_RATE_BOOK_SHEET_NAME = mappers["pip"]['sheet'].values[0]
             pipTable = pd.DataFrame(self.rateTables[company][PIP_RATE_BOOK_SHEET_NAME][1:], index=None, columns=self.rateTables[company][PIP_RATE_BOOK_SHEET_NAME][0])
-            pipTable = reorder_columns(pipTable).dropna()
+            pipTable = reorder_columns(pipTable, PIP_RATE_BOOK_SHEET_NAME).dropna()
 
         except (KeyError, IndexError) as e:
             # traceback.print_exc()
@@ -627,9 +636,9 @@ class Auto:
                 MED_RATE_BOOK_SHEET_NAME = mappers['med']['sheet'].values[0]
                 medTable = pd.DataFrame(self.rateTables[company][MED_RATE_BOOK_SHEET_NAME][1:], index=None, columns=self.rateTables[company][MED_RATE_BOOK_SHEET_NAME][0])
 
-                # Check if the data is from Utah and select only the first three columns
-                # Do not know why or how this is occuring. Reading in a None column.
-                medTable = reorder_columns(medTable).dropna()
+                # A None column here was an empty column beside the table in the ratebook
+                # (KS FA Med Pay); the BA and FA loaders now drop those.
+                medTable = reorder_columns(medTable, MED_RATE_BOOK_SHEET_NAME).dropna()
 
         except (KeyError, IndexError) as e:
             # traceback.print_exc()
@@ -697,6 +706,7 @@ class Auto:
                         # Case-insensitive match (input file casing can differ from the ratebook,
                         # e.g. VA "Specified Causes of Loss" vs ratebook "Specified Causes Of Loss").
                         group_key = str(group).strip().lower()
+                        group_found = False
                         for column in table.columns:
                             col_vals = table[column].to_list()
                             if group in col_vals or any(isinstance(v, str) and v.strip().lower() == group_key for v in col_vals):
@@ -706,7 +716,12 @@ class Auto:
                                 if group_key == "specified causes of loss":
                                     group = "Specified Causes Of Loss"
                                 table.rename(columns={table.columns[-1]: group}, inplace=True)
+                                group_found = True
                                 break  # stop after the first match for this group value
+                        if not group_found:
+                            # The whole table goes on unsplit, so this coverage's columns will be wrong.
+                            print(f"  Note ({company}): {sheet_name} {coverage}: '{group}' (input file group) is not in "
+                                  f"ratebook table {mappers[coverage]['sheet'].values[0]}; check the page.")
 
                         tables_list.append(table)
                         # Extract the group index from 'group1'/'group2'/'group3' → 1/2/3
@@ -756,11 +771,17 @@ class Auto:
                     for filt in filter_row:  # iterate filter_?_? values in that row
                         if pd.isnull(filt):
                             continue
+                        filter_found = False
                         for column in table.columns:  # find the column containing this filter value
                             if filt in table[column].values:
                                 table = table[table[column] == filt]
                                 table = table.drop(columns=[column])
+                                filter_found = True
                                 break  # stop after first match for this filter value
+                        if not filter_found:
+                            # Nothing is filtered, so the page gets an extra column and repeated territories.
+                            print(f"  Note ({company}): {sheet_name} {coverage}: filter '{filt}' (input file) is not in "
+                                  f"ratebook table {mappers[coverage]['sheet'].values[0]}; check the page.")
 
                 # Save the updated table back to the list
                 tables_list[i] = table

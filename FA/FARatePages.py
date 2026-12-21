@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 #  CONSTANTS  —  all paths / magic numbers live in config/constants.py
 # ==============================================================================
 from config.constants import (
+    BA_INPUT_FILE,            # FA reads BA's input file (LCM mapping, rule sheets)
     FA_CW_RATEBOOK_DEFAULT,   # FA uses its own CW ratebook, not BA's
     NAICS_FILE,
     NAICS_SHEET,
@@ -222,6 +223,77 @@ def process_sheet(sheet) -> Tuple[Optional[str], Optional[List]]:
     return sheet[SHEET_ID_CELL].value, cells
 
 
+# The three helpers below mirror BA/BARatePages.py (same names, same rules).
+# They are copied rather than imported: importing BA.BARatePages would run its
+# logging.basicConfig first and send FA's log lines to "BA Exceptions.log".
+
+def _is_blank(value) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def drop_blank_trailing_columns(rows: List[List]) -> Tuple[List[List], int]:
+    """
+    Remove the columns at the right edge of a table that are blank in every
+    row, header included.  Returns (rows, number of columns removed).
+
+    Why?
+        A sheet's used range can run past its table (a cell that was formatted,
+        or typed in and then cleared).  process_sheet reads up to that edge, so
+        those columns arrive with a blank (None) header and ride along into
+        every table built from the sheet.  KS Farm Auto, Rule 232: the Med Pay
+        sheet PrivatePassengerMedicalPaymentsTextBasePremiumKS had one, which
+        crashed buildBaseRates ("'NoneType' object has no attribute 'lower'")
+        and also made the LCM / company deviation step skip that sheet
+        (BARates.process_ratebook multiplies the last value of each row, which
+        was the blank instead of the premium).
+
+    Only columns with nothing at all in them are removed, and at least two
+    columns are always kept, as callers read the second column of a table.
+    """
+    width = max((len(row) for row in rows), default=0)
+    keep = width
+    while keep > 2 and all(len(row) < keep or _is_blank(row[keep - 1]) for row in rows):
+        keep -= 1
+    if keep == width:
+        return rows, 0
+    return [row[:keep] for row in rows], width - keep
+
+
+_LCM_MAPPED_SHEETS: Optional[frozenset] = None
+
+
+def _lcm_mapped_sheets() -> frozenset:
+    """Tables the LCM / company deviation step multiplies (BA Input File, "LCM-Comp Dev Mapping")."""
+    global _LCM_MAPPED_SHEETS
+    if _LCM_MAPPED_SHEETS is None:
+        try:
+            mapping = pd.read_excel(BA_INPUT_FILE, sheet_name="LCM-Comp Dev Mapping")
+            _LCM_MAPPED_SHEETS = frozenset(mapping["sheetnames"].dropna().astype(str))
+        except Exception as exc:
+            logger.warning("Could not read the LCM mapping from %s: %s", BA_INPUT_FILE, exc)
+            _LCM_MAPPED_SHEETS = frozenset()
+    return _LCM_MAPPED_SHEETS
+
+
+def _report_trimmed_sheets(company: str, trimmed: List[str]) -> None:
+    """
+    Ratebooks have empty columns beside the table on many sheets, so the full
+    list goes to the log only.  The console gets a note only for a table the
+    LCM / company deviation step uses: that step multiplies the last value of
+    each row, which used to be the blank, so that table's rates now include
+    the LCM and company deviation where earlier FA runs left them out.
+    """
+    counts: Dict[str, int] = {}
+    for name in trimmed:
+        counts[name] = counts.get(name, 0) + 1
+    logger.info("Company '%s': ignored empty columns right of the table on %d sheet(s): %s", company, len(trimmed),
+                ", ".join(f"{name} (x{n})" if n > 1 else name for name, n in sorted(counts.items())))
+    lcm_tables = sorted(set(trimmed) & _lcm_mapped_sheets())
+    if lcm_tables:
+        print(f"  Note ({company}): ignored an empty column beside {', '.join(lcm_tables)}; "
+              f"the LCM / company deviation now applies to these rates (earlier FA runs skipped it).")
+
+
 def process_ratebook(
     company: str,
     company_file: Union[pd.ExcelFile, str],
@@ -266,12 +338,19 @@ def process_ratebook(
         return company, None
 
     rate_tables: Dict[str, Any] = {}
+    trimmed: List[str] = []
     for sheet in wb:
         sheet_id, cells = process_sheet(sheet)
         if sheet_id is not None:
+            if cells and isinstance(cells[0], list):   # multi-column table
+                cells, dropped = drop_blank_trailing_columns(cells)
+                if dropped:
+                    trimmed.append(str(sheet_id))
             rate_tables[sheet_id] = cells
 
     wb.close()   # release the file handle — critical for read_only workbooks
+    if trimmed:
+        _report_trimmed_sheets(company, trimmed)
     return company, rate_tables
 
 

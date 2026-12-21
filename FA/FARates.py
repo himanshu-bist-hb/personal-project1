@@ -43,6 +43,7 @@ In buildFAPages(), move the rule's line up or down.
 
 import warnings
 import pandas as pd
+from openpyxl.utils import get_column_letter
 
 from BA.BARates import Auto as _BABase
 from config.constants import BA_INPUT_FILE
@@ -572,6 +573,29 @@ class Auto(_BABase):
     #               CompanyTest,
     #           )
     # =========================================================================
+
+    # Rule 232 PPT BR column widths (px) — FA only, a little narrower than BA's
+    # (BA formatBaseRates: A 70, B.. 140, Collision/Comprehensive 110).
+    # Lower limits, header font Arial 10 bold: "Subject to No Fault" needs ~125 px
+    # to stay on one line; "Comprehensive" needs ~104 px or Excel splits the word.
+    _RULE_232_TERRITORY_PX = 64
+    _RULE_232_COL_PX = 130
+    _RULE_232_LAST_TWO_PX = 106   # Collision, Comprehensive
+
+    def formatBaseRates(self, ws, rule: str):
+        """FA override — BA's base-rate formatting, then narrower Rule 232 columns."""
+        super().formatBaseRates(ws, rule)
+        if rule != "232":
+            return
+        last = ws.max_column
+        for col_idx in range(1, last + 1):
+            if col_idx == 1:
+                px = self._RULE_232_TERRITORY_PX
+            elif col_idx >= last - 1:
+                px = self._RULE_232_LAST_TWO_PX
+            else:
+                px = self._RULE_232_COL_PX
+            ws.column_dimensions[get_column_letter(col_idx)].width = self.pixelsToInches(px)
 
     def _page_rule_208(self, RatePages):
         """FA override — Rule 208 uses PolicyMinimumPremium_Ext instead of BA's table."""

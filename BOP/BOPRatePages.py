@@ -364,7 +364,12 @@ def _run_impl(
     # each program only costs its own workbook build and save.
     out_dir     = Path(folder_selected)
     base_tag    = "" if version == "2.0" else " (Pre 2.0)"
-    version_tag = base_tag + (" (Appetite)" if appetite else "") + (" (Small Market)" if small_market else "")
+    # Small Market files are tagged "(Small Market)" only — no "(Appetite)",
+    # even when the Appetite pages are built (user request).
+    if small_market:
+        version_tag = base_tag + " (Small Market)"
+    else:
+        version_tag = base_tag + (" (Appetite)" if appetite else "")
     xlsx_outs: List[str] = []
     pdf_outs:  List[str] = []
 

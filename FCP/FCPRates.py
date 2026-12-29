@@ -167,9 +167,84 @@ def _matching(names: Iterable[str], sheet: str) -> List[str]:
     return [sheet] if sheet in names else [n for n in names if n.strip() == sheet]
 
 
+class RatebookHierarchy:
+    """The NWAG ratebook first, then the Countrywide (CW) one: a table is read from NWAG when NWAG
+    has it, and from CW only when it does not.
+
+    A table is found by its tab name. Excel cuts a long name at 31 characters and numbers the
+    duplicates "(1)", "(2)", so the same table can have another tab name in the other ratebook (or
+    the same tab name can be another table). The full table name in each sheet's "Code" row settles
+    it: before taking a table from CW, NWAG is searched for that Code under a similar tab name."""
+
+    def __init__(self, nwag: pd.ExcelFile, cw: pd.ExcelFile):
+        self.nwag, self.cw = nwag, cw
+        self.sheet_names = list(dict.fromkeys([*nwag.sheet_names, *cw.sheet_names]))
+        self.from_cw: Dict[str, list] = {}       # CW tab name -> the pages that used it
+        self.warnings: Dict[str, None] = {}      # in the order they came up, once each
+        self._codes: Dict[Tuple[int, str], str] = {}
+
+    def find(self, sheet: str, page: RatePage) -> Tuple[pd.ExcelFile, List[str]]:
+        """(the ratebook to read, the tabs in it that sheet means)."""
+        mine, theirs = _matching(self.nwag.sheet_names, sheet), _matching(self.cw.sheet_names, sheet)
+        if mine:
+            if len(mine) == 1 and len(theirs) == 1:
+                ours, other = self._code(self.nwag, mine[0]), self._code(self.cw, theirs[0])
+                if ours and other and ours != other:
+                    self.warnings[f"{page.tab}: the tab '{mine[0]}' is a different table in the two ratebooks "
+                                  f"(NWAG Code {ours}, CW Code {other}). NWAG's was used. Check that it is the "
+                                  "one this page should print."] = None
+            return self.nwag, mine
+        if len(theirs) == 1:
+            code = self._code(self.cw, theirs[0])
+            stem = _tab_stem(theirs[0])
+            same = [n for n in self.nwag.sheet_names
+                    if code and _tab_stem(n) == stem and self._code(self.nwag, n) == code]
+            if same:
+                return self.nwag, same
+        if theirs:
+            for name in theirs:
+                pages = self.from_cw.setdefault(name, [])
+                if page.tab not in pages:
+                    pages.append(page.tab)
+        return (self.cw, theirs) if theirs else (self.nwag, [])
+
+    def _code(self, book: pd.ExcelFile, name: str) -> str:
+        """The full table name a ratebook sheet gives beside "Code" ("" if it has none)."""
+        key = (id(book), name)
+        if key not in self._codes:
+            top = pd.read_excel(book, sheet_name=name, header=None, dtype=object, nrows=12)
+            self._codes[key] = ""
+            for row in top.itertuples(index=False, name=None):
+                cells = [_clean(v) for v in row]
+                if cells and cells[0] == "Code":
+                    self._codes[key] = next((str(v) for v in cells[1:] if v is not None), "")
+                    break
+        return self._codes[key]
+
+    def report(self) -> List[dict]:
+        """What to tell the person after a build: the tables that came from CW, and any doubt."""
+        out = [{"level": "warning", "text": text} for text in self.warnings]
+        if self.from_cw:
+            used = "; ".join(f"{', '.join(pages)} ('{name}')" for name, pages in self.from_cw.items())
+            out.append({"level": "info", "text": "Read from the Countrywide ratebook, because the NWAG ratebook "
+                                                 f"does not have the table: {used}."})
+        else:
+            out.append({"level": "info", "text": "Every table was in the NWAG ratebook; nothing was read from "
+                                                 "the Countrywide ratebook."})
+        return out
+
+
+def _tab_stem(name: str) -> str:
+    """A tab name without its "(1)" and cut short, to compare names Excel truncated differently."""
+    return re.sub(r" \(\d+\)$", "", name.strip())[:26].casefold()
+
+
 def _read_sheet(ratebook: pd.ExcelFile, sheet: str, page: RatePage) -> pd.DataFrame:
-    """A ratebook sheet as it is, without headers."""
-    found = _matching(ratebook.sheet_names, sheet)
+    """A ratebook sheet as it is, without headers. ratebook: one ratebook, or a RatebookHierarchy."""
+    if isinstance(ratebook, RatebookHierarchy):
+        ratebook, found = ratebook.find(sheet, page)
+    else:
+        found = _matching(ratebook.sheet_names, sheet)
     if len(found) > 1:
         raise ValueError(f"'{sheet}' (for the {page.tab} page) matches {len(found)} ratebook sheets: "
                          f"{_some(found, 6)}. Write the one to read, in full, on the FCP Input File.")

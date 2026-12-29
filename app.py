@@ -204,6 +204,7 @@ st.session_state.setdefault("cp_hex_result",   None)
 # One upload only: the NWAG ratebook. Kept here (not in the uploader widget, which
 # Streamlit empties whenever the page is left), with what was read from it.
 st.session_state.setdefault("fcp_file",         None)    # {"name","bytes","id","info"} or None
+st.session_state.setdefault("fcp_cw_file",      None)    # the same, for the optional Countrywide ratebook
 st.session_state.setdefault("fcp_upload_reset", 0)
 st.session_state.setdefault("fcp_save_dir",     "")
 st.session_state.setdefault("fcp_confirm_step", "idle")  # idle | confirm | processing | pdf_processing
@@ -951,7 +952,7 @@ LOB_SUBS  = {
     "Work Comp":         "Work Comp rate page configuration",
     "Business Owners Policy": "All Programs rate page configuration",
     "Commercial Property": "Upload ratebooks &nbsp;&middot;&nbsp; Choose Small / Middle Market contents &nbsp;&middot;&nbsp; Generate output",
-    "Farm Commercial Property": "Upload the NWAG ratebook &nbsp;&middot;&nbsp; Choose rate pages &nbsp;&middot;&nbsp; Generate output",
+    "Farm Commercial Property": "Upload the NWAG ratebook (and Countrywide, if needed) &nbsp;&middot;&nbsp; Generate output",
 }
 
 if active_tool == "comparator":
@@ -3454,7 +3455,7 @@ elif active_lob == "Farm Commercial Property":
 
     import html as _html
     from FCP.fcp_config import load_fcp_config
-    from FCP.FCPRatePages import inspect_ratebook as fcp_inspect
+    from FCP.FCPRatePages import inspect_ratebook as fcp_inspect, inspect_cw_ratebook as fcp_inspect_cw
     from FCP.FCPRates import missing_sheets as fcp_missing_sheets
 
     def fcp_rdy(ok, title, sub):
@@ -3475,9 +3476,11 @@ elif active_lob == "Farm Commercial Property":
             st.rerun()
     else:
         fcp_file = st.session_state.fcp_file
+        fcp_cw = st.session_state.fcp_cw_file
         # Coming from another page: Streamlit has emptied the uploader, so forget its last state.
         if not st.session_state.get("_fcp_on_page"):
             st.session_state._fcp_up_had_file = False
+            st.session_state._fcp_cw_up_had_file = False
         st.session_state._fcp_on_page = True
 
         # Every page in the FCP Input File's Rate Pages tab is built; there is nothing to choose.
@@ -3488,8 +3491,9 @@ elif active_lob == "Farm Commercial Property":
         # ── Ratebook upload ───────────────────────────────────────────────────
         with L:
             st.markdown('<div class="sec-label">&#128194; &nbsp;Proposed Ratebook</div>', unsafe_allow_html=True)
-            st.markdown('<p class="f-hint">Only one file is needed: the <b>NWAG</b> (Nationwide Agribusiness) '
-                        'Farm Commercial Property ratebook. The state and effective date are read from it.</p>',
+            st.markdown('<p class="f-hint">The <b>NWAG</b> (Nationwide Agribusiness) Farm Commercial Property '
+                        'ratebook is required; the state and effective date are read from it. The <b>Countrywide</b> '
+                        'ratebook is optional: a table NWAG does not have is read from it.</p>',
                         unsafe_allow_html=True)
             up = st.file_uploader("Select the NWAG ratebook", type=["xlsx", "xlsm", "xls"], accept_multiple_files=False,
                                   key=f"fcp_up_{st.session_state.fcp_upload_reset}")
@@ -3508,34 +3512,64 @@ elif active_lob == "Farm Commercial Property":
                 st.markdown(f'<div style="font-size:12px;color:#1a7f37;margin:-4px 0 2px 2px;">&#10003;&nbsp; '
                             f'{_html.escape(fcp_file["name"])}</div>', unsafe_allow_html=True)
 
+            cw_up = st.file_uploader("Select the Countrywide ratebook (optional)", type=["xlsx", "xlsm", "xls"],
+                                     accept_multiple_files=False, key=f"fcp_cw_up_{st.session_state.fcp_upload_reset}")
+            if cw_up is not None and (fcp_cw is None or fcp_cw.get("id") != cw_up.file_id):
+                with st.spinner("Reading the Countrywide ratebook…"):
+                    data = cw_up.getvalue()
+                    fcp_cw = {"name": cw_up.name, "bytes": data, "id": cw_up.file_id, "info": fcp_inspect_cw(data)}
+                st.session_state.fcp_cw_file = fcp_cw
+                st.session_state.fcp_run_status = "idle"
+            elif cw_up is None and st.session_state.get("_fcp_cw_up_had_file") and fcp_cw:
+                st.session_state.fcp_cw_file = fcp_cw = None
+                st.session_state.fcp_run_status = "idle"
+            st.session_state._fcp_cw_up_had_file = cw_up is not None
+            if fcp_cw:
+                st.markdown(f'<div style="font-size:12px;color:#1a7f37;margin:-4px 0 2px 2px;">&#10003;&nbsp; '
+                            f'{_html.escape(fcp_cw["name"])}</div>', unsafe_allow_html=True)
+
             # What was found in it, and what is missing for the chosen pages
             info = fcp_file["info"] if fcp_file else None
             # (page tab, sheet) pairs: a page may read several sheets (IRPM: one per line)
-            missing = fcp_missing_sheets(info["sheets"], chosen) if info and not info["error"] else []
+            cw_error = fcp_cw["info"]["error"] if fcp_cw else ""
+            cw_sheets = fcp_cw["info"]["sheets"] if fcp_cw else []
+            missing = (fcp_missing_sheets(info["sheets"] + cw_sheets, chosen)
+                       if info and not info["error"] else [])
             if fcp_file is None:
                 row = ('arow-empty', 'Not uploaded', 'astat-empty', '—', 'afile')
             elif info["error"]:
                 row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])} — {_html.escape(info["error"])}',
                        'astat-err', '&#10005;', 'afile afile-err')
             elif missing:
-                row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])} — no ' + ", no ".join(
+                row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_file["name"])}'
+                                     f'{" and the Countrywide ratebook have" if fcp_cw else " —"} no ' + ", no ".join(
                            f"'{_html.escape(s)}' sheet (for {_html.escape(t)})" for t, s in missing),
                        'astat-err', '&#10005;', 'afile afile-err')
             else:
                 row = ('arow-ok', f'{_html.escape(fcp_file["name"])} &nbsp;&middot;&nbsp; {_html.escape(info["state"])} '
                                   f'&middot; effective {info["effective"]}', 'astat-ok', '&#10003;', 'afile afile-assigned')
+            if fcp_cw is None:
+                cw_row = ('arow-empty', 'Not uploaded', 'astat-empty', '—', 'afile')
+            elif cw_error:
+                cw_row = ('arow-error', f'&#9888;&nbsp; {_html.escape(fcp_cw["name"])} — {_html.escape(cw_error)}',
+                          'astat-err', '&#10005;', 'afile afile-err')
+            else:
+                cw_row = ('arow-ok', _html.escape(fcp_cw["name"]), 'astat-ok', '&#10003;', 'afile afile-assigned')
             st.markdown(f'<div class="assign-wrap"><div class="assign-hdr"><span>File Assignment</span>'
-                        f'<span>{1 if fcp_file else 0} of 1 uploaded</span></div>'
+                        f'<span>{bool(fcp_file) + bool(fcp_cw)} of 2 uploaded</span></div>'
                         f'<div class="arow {row[0]}"><span class="aco">NWAG ratebook <span class="ab-req">Required</span></span>'
-                        f'<span class="{row[4]}">{row[1]}</span><span class="astat {row[2]}">{row[3]}</span></div></div>',
+                        f'<span class="{row[4]}">{row[1]}</span><span class="astat {row[2]}">{row[3]}</span></div>'
+                        f'<div class="arow {cw_row[0]}"><span class="aco">Countrywide ratebook</span>'
+                        f'<span class="{cw_row[4]}">{cw_row[1]}</span><span class="astat {cw_row[2]}">{cw_row[3]}</span></div></div>',
                         unsafe_allow_html=True)
 
-            if fcp_file:
+            if fcp_file or fcp_cw:
                 spacer(8)
                 _, clr = st.columns([5, 1])
                 with clr:
                     if st.button("Clear", type="secondary", key="fcp_clear_btn"):
                         st.session_state.fcp_file = None
+                        st.session_state.fcp_cw_file = None
                         st.session_state.fcp_upload_reset += 1
                         st.session_state.fcp_run_status = "idle"
                         st.rerun()
@@ -3572,6 +3606,9 @@ elif active_lob == "Farm Commercial Property":
                 (bool(sdv), "Save location", _html.escape(("…"+sdv[-36:]) if len(sdv)>38 else sdv) if sdv else "Not yet selected",
                  "save location"),
             ]
+            if cw_error:       # optional, but a file that was uploaded must open
+                checks.insert(1, (False, "Countrywide ratebook", "Can't be opened — see File Assignment",
+                                  "Countrywide ratebook"))
             st.markdown('<div class="sec-label">&#128203; &nbsp;Readiness</div>', unsafe_allow_html=True)
             st.markdown('<div class="rdy-card">' + "".join(fcp_rdy(ok, t, s) for ok, t, s, _ in checks) + '</div>',
                         unsafe_allow_html=True)
@@ -3616,6 +3653,7 @@ elif active_lob == "Farm Commercial Property":
                     st.session_state.fcp_result = run_fcp_rate_pages(
                         folder_selected=st.session_state.fcp_save_dir,
                         nwag_ratebook=fcp_file["bytes"] if fcp_file else None,
+                        cw_ratebook=fcp_cw["bytes"] if fcp_cw else None,
                         pages=[p.code for p in chosen],
                         progress_callback=fcp_progress)
                     st.session_state.fcp_run_status = "success"; st.session_state.fcp_pdf_status = "idle"

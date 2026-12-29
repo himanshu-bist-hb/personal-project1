@@ -3,7 +3,7 @@
 # ------------------------------------------------------------------------------
 # Same shape as CP/CPRatePages.py and BA/BARatePages.py:
 #     inspect_ratebook()  quick look at an uploaded ratebook (state, date, problems)
-#     run()               NWAG ratebook (uploaded bytes) -> saved .xlsx
+#     run()               NWAG ratebook, then optionally CW (uploaded bytes) -> saved .xlsx
 #     generate_pdf_only() .xlsx -> PDF through Excel's own print engine
 # The page layout is in FCPRates.py, the page contents in the FCP Input File
 # (fcp_config.py). The PDF is the shared exporter in BA/BApagebreaks.py, the
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 OUTPUT_NAME = "{state_abb} {effective} Farm CP Rate Pages"      # + .xlsx / .pdf
 
 
-def load_ratebook(source) -> pd.ExcelFile:
+def load_ratebook(source, which: str = "NWAG") -> pd.ExcelFile:
     """Open the uploaded ratebook (bytes, file-like or path)."""
     try:
         if isinstance(source, (bytes, bytearray)):
@@ -37,7 +37,7 @@ def load_ratebook(source) -> pd.ExcelFile:
             return pd.ExcelFile(io.BytesIO(source.read()))
         return pd.ExcelFile(str(source))
     except Exception as exc:
-        raise ValueError(f"The NWAG ratebook could not be opened as an Excel workbook ({exc}).") from exc
+        raise ValueError(f"The {which} ratebook could not be opened as an Excel workbook ({exc}).") from exc
 
 
 def inspect_ratebook(source) -> Dict[str, object]:
@@ -54,10 +54,21 @@ def inspect_ratebook(source) -> Dict[str, object]:
     return out
 
 
+def inspect_cw_ratebook(source) -> Dict[str, object]:
+    """What the app needs from an uploaded Countrywide ratebook: {"sheets" [sheet names], "error"}."""
+    try:
+        return {"sheets": list(load_ratebook(source, "Countrywide").sheet_names), "error": ""}
+    except Exception as exc:
+        return {"sheets": [], "error": str(exc)}
+
+
 def run(folder_selected: str, nwag_ratebook, pages: Optional[Iterable[str]] = None,
-        progress_callback: Optional[Callable[[str], None]] = None) -> Dict[str, str]:
+        progress_callback: Optional[Callable[[str], None]] = None, cw_ratebook=None) -> Dict[str, str]:
     """
     Build the Farm CP rate pages from the NWAG ratebook and save them in folder_selected.
+
+    cw_ratebook (optional): the Countrywide ratebook. A table is read from NWAG when NWAG has it,
+    otherwise from CW. The state and effective date always come from NWAG.
 
     pages: the PageCodes to build (from the FCP Input File); None builds every page.
     Returns {"xlsx": saved workbook, "pdf": where generate_pdf_only() should write the PDF,
@@ -86,14 +97,22 @@ def run(folder_selected: str, nwag_ratebook, pages: Optional[Iterable[str]] = No
     rb = load_ratebook(nwag_ratebook)
     info = FCPRates.get_rate_book_info(rb)
     say(f"State: {info.state} ({info.state_abb}), effective {FCPRates.file_date(info)}")
-    missing = FCPRates.missing_sheets(rb, chosen)
+    source = rb
+    if cw_ratebook:
+        say("Opening the Countrywide ratebook...")
+        source = FCPRates.RatebookHierarchy(rb, load_ratebook(cw_ratebook, "Countrywide"))
+    missing = FCPRates.missing_sheets(source, chosen)
     if missing:
-        raise ValueError("The NWAG ratebook has no " + "; no ".join(
+        who = "Neither the NWAG nor the Countrywide ratebook has a" if cw_ratebook else "The NWAG ratebook has no"
+        hint = "" if cw_ratebook else " If these are countrywide tables, upload the Countrywide ratebook too."
+        raise ValueError(f"{who} " + ("; " if cw_ratebook else "; no ").join(
             f"'{sheet}' sheet (needed for the {tab} page)" for tab, sheet in missing)
-            + ". Is this the Farm Commercial Property ratebook?")
+            + ". Is this the Farm Commercial Property ratebook?" + hint)
 
     notes = []
-    book = FCPRates.build_workbook(rb, info, chosen, cfg, progress=say, notes=notes)
+    book = FCPRates.build_workbook(source, info, chosen, cfg, progress=say, notes=notes)
+    if cw_ratebook:
+        notes = source.report() + notes
     for n in notes:
         say(n["text"])
 

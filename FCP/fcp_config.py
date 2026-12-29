@@ -6,8 +6,10 @@ Commercial Property (Farm CP) rate pages. It holds the fonts and margins, the he
 footer text, the list of rate pages (tab name, title, sub-title, ratebook sheet), and what
 each page shows, which is one of:
   - the columns of one ratebook table ('Page Columns', optionally only some of its rows);
-  - a short list of "label | value" lines, each value read from its own ratebook sheet or
-    typed in ('Page Rows', e.g. the IRPM page);
+  - a short list of "label | value" lines, each value read from its own ratebook sheet (the
+    row picked by WhereColumn / WhereValue when the sheet has several) or typed in ('Page
+    Rows', e.g. the IRPM page; ListStyle Plain on 'Rate Pages' for unboxed lines, e.g. the
+    Minimum Premium page);
   - class rates: one block per class under group headings, one column per construction
     ('Class Page Layout' + 'Class List', e.g. the Basic Group I page).
 This is the ONLY place that reads that workbook (same idea as BOP/bop_config.py).
@@ -38,14 +40,44 @@ _TABS = {
     "Page Rows":           ("PageCode", "Label", "RatebookSheet", "RatebookColumn", "Value", "NumberFormat"),
     "Class Page Layout":   ("PageCode", "Item", "PrintedText", "RatebookName", "NumberFormat", "Indent"),
     "Class List":          ("PageCode", "Group", "ClassCode", "Description"),
+    "Page Blocks":         ("PageCode", "Type", "Block", "Text", "RatebookSheet", "RatebookColumn", "NumberFormat"),
 }
 # Columns a tab may have but need not, and tabs the file may leave out: an older Input File
 # without them still works.
 _OPTIONAL_COLUMNS = {
-    "Rate Pages":   ("FooterCenter",),
-    "Page Columns": ("ShowOnly",),
+    "Rate Pages":   ("FooterCenter", "ListStyle", "TitleStyle", "HeadingStyle", "ColumnWidths",
+                     "WhereColumn", "WhereValue", "LabelHeading", "ValueHeading", "FirstPage"),
+    "Page Columns": ("ShowOnly", "IfBlank", "RatebookSheet", "GroupHeading", "Align", "RowOrder", "PrintAs", "RangeTo", "Block", "MatchColumn",
+                     "WhereColumn", "WhereValue"),
+    "Page Rows":    ("WhereColumn", "WhereValue"),
 }
-_OPTIONAL_TABS = ("Page Rows", "Class Page Layout", "Class List")
+# ListStyle on 'Rate Pages' (a list page only) -> True when the lines are plain (no boxes, no blank rows).
+_LIST_STYLES = {"": False, "boxed": False, "plain": True}
+# TitleStyle on 'Rate Pages' (any page) -> True when the sub-title sits directly under the title
+# (no blank row between them), as on the filed Civil Authority page.
+_TITLE_STYLES = {"": False, "normal": False, "together": True, "label": False}
+# ... "label": the title is a bold label that is not underlined ("Rating Factor" on Money and Securities).
+# HeadingStyle on 'Rate Pages' (a ratebook table page, or a list page with column headings): blank is boxed and bold (italic too if
+# HeadingItalic); "italic" is boxed, italic, not bold (Cosmetic Exclusion); "open" has no boxes
+# around the headings, not bold, a column's own heading italic and one across columns upright
+# (Crime Endorsement); "regular" is boxed, neither bold nor italic (Business Income Coinsurance).
+_HEADING_STYLES = {"": "bold", "bold": "bold", "italic": "italic", "open": "open", "regular": "regular"}
+# As a 'Page Columns' RatebookColumn on a 'Page Blocks' page: print the Text of the block row the
+# values come from (the coverage name), which the ratebook does not have.
+TEXT_COLUMN = "(text)"
+# ... and as one, leave an empty, unboxed cell, so that a table starts further right than the one above it.
+BLANK_COLUMN = "(blank)"
+_BLOCK_TYPES = ("value", "label", "text", "table", "page break")
+# In a 'Page Columns' RowOrder, this word stands for every number in the column, smallest first.
+ROW_ORDER_NUMBERS = "numbers"
+# Align on 'Page Columns': where the values of a column sit in their boxes.
+_ALIGNS = {"": "center", "center": "center", "centre": "center", "left": "left", "right": "right"}
+# ColumnWidths on 'Rate Pages' (a ratebook table page) -> True when every column is as wide as the
+# widest one, as on the filed Large Premium Discount page. Blank: each fits its own longest entry.
+# A number instead is the narrowest a column may be, in Excel column-width units, for a table whose
+# own entries are too short to make the box the filed size (the one-column cause of loss factor pages).
+_COLUMN_WIDTHS = {"": False, "fit": False, "equal": True}
+_OPTIONAL_TABS = ("Page Rows", "Class Page Layout", "Class List", "Page Blocks")
 _NUMBER_SETTINGS = ("FontSize", "HeaderFontSize", "FooterFontSize", "LeftMargin", "RightMargin",
                     "TopMargin", "BottomMargin", "HeaderMargin", "FooterMargin")
 _TEXT_SETTINGS = ("FontName", "HeaderFontName", "FooterFontName", "BorderColor", "EffectiveDateFormat")
@@ -110,6 +142,17 @@ class PageColumn:
     heading: str              # heading printed on the rate page, e.g. "LCM"
     number_format: str        # Excel number format, e.g. "#,##0.000" ("General" if left blank)
     show_only: Optional[ShowOnly] = None     # None: every row of the ratebook table
+    if_blank: object = None   # printed where the ratebook cell is blank (None: left blank)
+    sheet: str = ""           # read from this ratebook sheet instead of the page's ("" = the page's): its own table
+    group_heading: str = ""   # caption above the heading, across the neighbouring columns that share it
+    align: str = "center"     # "left", "center" or "right"
+    row_order: Tuple[str, ...] = ()          # order the table's rows by this column ((): the ratebook's order)
+    print_as: Tuple[Tuple[str, str], ...] = ()   # (ratebook value, what is printed for it); (): the value itself
+    range_to: str = ""        # the ratebook column with the top of a range whose bottom is ratebook_column
+    match_column: str = ""    # 'Page Blocks' page: looked up in this column's own sheet, in the row whose
+                              # match_column holds the same value as the table's first column
+    where_column: str = ""    # cross table: the column holds this ratebook_column only from the rows
+    where_value: str = ""     # whose where_column is where_value (* matches any text), e.g. Occupancy = Office
 
 
 @dataclass(frozen=True)
@@ -120,6 +163,8 @@ class PageRow:
     ratebook_column: str      # the column heading above it in that sheet ("" when typed in)
     value: object             # the value typed on the Input File (None when read from the ratebook)
     number_format: str        # Excel number format of the value ("General" if left blank)
+    where_column: str = ""    # when the sheet has several rows: the column that picks one, e.g. "PERP Indicator" ...
+    where_value: object = None    # ... and its value in that row, e.g. False ("" / None: the sheet holds one value)
 
     @property
     def typed(self) -> bool:
@@ -175,16 +220,44 @@ class ClassGrid:
 
 
 @dataclass(frozen=True)
+class PageBlock:
+    """One piece of a page built from the 'Page Blocks' tab, top to bottom."""
+    kind: str                 # "value" (a label | value box), "label" (a boxed line), "text", "table" or
+                              # "page break" (a new printed page, under the title again; text: its sub-title)
+    text: str = ""            # the label, the boxed line or the text ("" for a table)
+    row: Optional[PageRow] = None            # value: where its number is read
+    columns: Tuple[PageColumn, ...] = ()     # table: its columns ('Page Columns' rows with its Block) ...
+    sources: Tuple[Tuple[str, str], ...] = ()    # ... and (ratebook sheet, Text) stacked into it, in order
+    tight: bool = False       # a text with no blank row above it (Block 'No gap' on its 'Page Blocks' row)
+    bold: bool = False        # a text printed bold (Block 'Bold')
+
+
+@dataclass(frozen=True)
 class RatePage:
     code: str                 # short key that links the tabs, e.g. "LCM"
     tab: str                  # sheet tab name in the rate-page workbook (also printed in the footer)
     title: str                # first line, bold and underlined
-    subtitle: str             # line under the title ("" = none: the table moves up a row)
+    subtitle: str             # line under the title ("" = none: the table moves up a row). Several lines
+                              # (Alt+Enter) are one row each: text that explains the table below it
     ratebook_sheet: str       # sheet read from the NWAG ratebook ("" allowed for a list page)
     columns: Tuple[PageColumn, ...]          # a table page: its columns ('Page Columns' tab) ...
     rows: Tuple[PageRow, ...] = ()           # ... or a list page: its lines ('Page Rows' tab) ...
     grid: Optional[ClassGrid] = None         # ... or a class page ('Class Page Layout' + 'Class List' tabs)
     footer_center: str = ""                  # this page's own bottom-middle text ("" = the usual one)
+    plain: bool = False                      # list page: lines without boxes, no blank rows (ListStyle Plain)
+    together: bool = False                   # sub-title directly under the title, no blank row (TitleStyle Together)
+    heading_style: str = "bold"              # "bold", "italic", "open" or "regular" (HeadingStyle)
+    equal_widths: bool = False               # every table column as wide as the widest (ColumnWidths Equal)
+    where_column: str = ""                   # table page: print only the rows where this ratebook column ...
+    where_value: object = None               # ... holds this value, e.g. Cause of Loss = Basic
+
+    min_width: float = 0.0                   # no table column narrower than this (ColumnWidths as a number)
+    list_headings: Tuple[str, ...] = ()      # list page: () or (LabelHeading, ValueHeading) above its two columns
+    blocks: Tuple[PageBlock, ...] = ()       # ... or a page of blocks ('Page Blocks' tab)
+    label_title: bool = False                # title bold but not underlined (TitleStyle Label)
+    first_page: int = 1                      # number of the sheet's first printed page (FirstPage)
+    widths: Tuple[float, ...] = ()           # page of blocks: the width of each column, left to right
+                                             # (ColumnWidths as a list); () = fit the entries
 
     @property
     def is_list(self) -> bool:
@@ -194,9 +267,22 @@ class RatePage:
     @property
     def sheets(self) -> Tuple[str, ...]:
         """Every ratebook sheet the page reads (none for a list page whose values are all typed in)."""
+        if self.blocks:
+            found = [b.row.ratebook_sheet for b in self.blocks if b.row] + [s for b in self.blocks for s, _ in b.sources]
+            found += [c.sheet for b in self.blocks for c in b.columns if c.match_column]
+            return tuple(dict.fromkeys(found))
         if self.is_list:
             return tuple(dict.fromkeys(r.ratebook_sheet for r in self.rows if not r.typed))
-        return (self.ratebook_sheet,)
+        return tuple(sheet for sheet, _ in self.tables) or (self.ratebook_sheet,)
+
+    @property
+    def tables(self) -> Tuple[Tuple[str, Tuple[PageColumn, ...]], ...]:
+        """A table page's tables, top to bottom: (ratebook sheet, its columns). The columns that
+        read the page's own sheet make one table; each other sheet named on them makes another."""
+        found: Dict[str, list] = {}
+        for col in self.columns:
+            found.setdefault(col.sheet or self.ratebook_sheet, []).append(col)
+        return tuple((sheet, tuple(cols)) for sheet, cols in found.items())
 
 
 @dataclass(frozen=True)
@@ -346,9 +432,52 @@ def _read_pages(wb) -> Tuple[RatePage, ...]:
         if tab.lower() in seen_tabs:
             raise InputFileError(f"{where}: TabName {tab!r} is already used by page {seen_tabs[tab.lower()]}.")
         seen_tabs[tab.lower()] = code
+        style = _text(rec.get("ListStyle"))
+        if style.casefold() not in _LIST_STYLES:
+            raise InputFileError(f"{where}: ListStyle {style!r} is not known. Leave it blank (boxed lines, like IRPM) "
+                                 "or write Plain (no boxes and no blank rows, like Minimum Premium).")
+        title_style = _text(rec.get("TitleStyle"))
+        if title_style.casefold() not in _TITLE_STYLES:
+            raise InputFileError(f"{where}: TitleStyle {title_style!r} is not known. Leave it blank (a blank row "
+                                 "between the title and the sub-title) or write Together (the sub-title directly "
+                                 "under the title).")
+        heading_style = _text(rec.get("HeadingStyle"))
+        if heading_style.casefold() not in _HEADING_STYLES:
+            raise InputFileError(f"{where}: HeadingStyle {heading_style!r} is not known. Leave it blank (bold column "
+                                 "headings), Italic (italic headings that are not bold), Regular (neither bold nor "
+                                 "italic) or Open (no boxes around the headings).")
+        column_widths = _text(rec.get("ColumnWidths"))
+        min_width = 0.0
+        widths = ()
+        if re.fullmatch(r"\d+(\.\d+)?(\s*,\s*\d+(\.\d+)?)+", column_widths):
+            widths = tuple(float(w) for w in column_widths.split(","))
+            if not all(1 <= w <= 255 for w in widths):
+                raise InputFileError(f"{where}: each width in ColumnWidths must be from 1 to 255.")
+            column_widths = ""
+        if re.fullmatch(r"\d+(\.\d+)?", column_widths) and 1 <= float(column_widths) <= 255:
+            min_width, column_widths = float(column_widths), ""
+        if column_widths.casefold() not in _COLUMN_WIDTHS:
+            raise InputFileError(f"{where}: ColumnWidths {column_widths!r} is not known. Leave it blank (each column "
+                                 "fits its own entries), write Equal (all columns as wide as the widest) or a number from "
+                                 "1 to 255 (no column narrower than that).")
+        where_column, where_value = _read_where(rec, f"page {code}", where)
+        first_page = _text(rec.get("FirstPage")) or "1"
+        if not re.fullmatch(r"[1-9]\d{0,3}(\.0)?", first_page):
+            raise InputFileError(f"{where}: FirstPage {first_page!r} is not a page number. Leave it blank (the sheet's "
+                                 "pages are numbered from 1) or write the number of its first page.")
+        headings = (_text(rec.get("LabelHeading")), _text(rec.get("ValueHeading")))
+        if bool(headings[0]) != bool(headings[1]):
+            raise InputFileError(f"{where}: LabelHeading and ValueHeading (the headings above the two columns of a "
+                                 "list page) go together: fill in both, or leave both blank.")
         pages[code] = dict(code=code, tab=tab, title=_text(rec["Title"]), subtitle=_text(rec["Subtitle"]),
                            ratebook_sheet=_text(rec["RatebookSheet"]), columns=[], rows=[], where=where,
-                           footer_center=_text(rec.get("FooterCenter")))
+                           footer_center=_text(rec.get("FooterCenter")), plain=_LIST_STYLES[style.casefold()],
+                           together=_TITLE_STYLES[title_style.casefold()],
+                           label_title=title_style.casefold() == "label", first_page=int(float(first_page)),
+                           heading_style=_HEADING_STYLES[heading_style.casefold()],
+                           equal_widths=_COLUMN_WIDTHS[column_widths.casefold()],
+                           where_column=where_column, where_value=where_value, min_width=min_width, widths=widths,
+                           list_headings=headings if headings[0] else ())
     if not pages:
         raise InputFileError("FCP Input File, 'Rate Pages' tab: there are no rate pages listed.")
 
@@ -359,11 +488,29 @@ def _read_pages(wb) -> Tuple[RatePage, ...]:
             raise InputFileError(f"{where}: PageCode {code!r} is not on the 'Rate Pages' tab.")
         if not _text(rec["RatebookColumn"]):
             raise InputFileError(f"{where}: RatebookColumn is empty.")
+        align = _text(rec.get("Align"))
+        if align.casefold() not in _ALIGNS:
+            raise InputFileError(f"{where}: Align {align!r} is not known. Write Left, Center or Right, or leave "
+                                 "it blank (centred).")
+        if _text(rec.get("RangeTo")) and _read_if_blank(rec.get("IfBlank"), where) is not None:
+            raise InputFileError(f"{where}: a column with a RangeTo prints \"and greater\" where the top of the "
+                                 "range is blank, so it cannot also have an IfBlank. Clear one of them.")
+        pick_column, pick_value = _read_where(rec, f"a column of page {code}", where)
+        pages[code].setdefault("column_blocks", []).append((value_key(_text(rec.get("Block"))), where))
         pages[code]["columns"].append(PageColumn(
             ratebook_column=_text(rec["RatebookColumn"]),
             heading=_text(rec["Heading"]) or _text(rec["RatebookColumn"]),
             number_format=_text(rec["NumberFormat"]) or "General",
-            show_only=_read_show_only(rec.get("ShowOnly"), where)))
+            show_only=_read_show_only(rec.get("ShowOnly"), where),
+            if_blank=_read_if_blank(rec.get("IfBlank"), where),
+            sheet=_text(rec.get("RatebookSheet")),
+            group_heading=_text(rec.get("GroupHeading")),
+            align=_ALIGNS[align.casefold()],
+            row_order=_read_row_order(rec.get("RowOrder"), where),
+            print_as=_read_print_as(rec.get("PrintAs"), where),
+            range_to=_text(rec.get("RangeTo")),
+            match_column=_text(rec.get("MatchColumn")),
+            where_column=pick_column, where_value="" if pick_value is None else str(pick_value)))
 
     for n, rec in _rows(wb, "Page Rows"):
         where = f"FCP Input File, 'Page Rows' tab, row {n}"
@@ -373,10 +520,48 @@ def _read_pages(wb) -> Tuple[RatePage, ...]:
         pages[code]["rows"].append(_read_page_row(rec, pages[code], where))
 
     layouts, classes = _read_class_layouts(wb, pages), _read_class_list(wb, pages)
+    blocks = _read_page_blocks(wb, pages)
 
     out = []
     for code, p in pages.items():
         where = p.pop("where")
+        column_blocks = p.pop("column_blocks", [])
+        crossed = [col for col in p["columns"] if col.where_column]
+        if crossed:
+            if code in blocks:
+                raise InputFileError(f"FCP Input File: WhereColumn on 'Page Columns' (a cross table) is not for a page "
+                                     f"listed on the 'Page Blocks' tab. Clear it for page {code}.")
+            if len(crossed) == len(p["columns"]) or any(col.sheet for col in p["columns"]) or p["where_column"]:
+                raise InputFileError(f"FCP Input File: page {code} is a cross table (WhereColumn on 'Page Columns'). It "
+                                     "needs at least one column without a WhereColumn, which names each row, and reads "
+                                     "one sheet: no RatebookSheet on its columns and no WhereColumn on 'Rate Pages'.")
+        if code in blocks:
+            if p["rows"] or code in layouts or code in classes:
+                raise InputFileError(f"FCP Input File: page {code} is on the 'Page Blocks' tab, so it cannot also be "
+                                     "on 'Page Rows' or the class tabs.")
+            if p["where_column"] or p["plain"] or p["list_headings"]:
+                raise InputFileError(f"{where}: WhereColumn, ListStyle and LabelHeading are not used by a page of "
+                                     f"blocks ('Page Blocks' tab). Clear them for page {code}.")
+            joined = _join_blocks(code, blocks[code], p["columns"], column_blocks)
+            across = max((len(b.columns) for b in joined if b.kind == "table"), default=2)
+            if p["widths"] and len(p["widths"]) < across:
+                raise InputFileError(f"{where}: ColumnWidths lists {len(p['widths'])} widths, but a table of page "
+                                     f"{code} has {across} columns. List one width for each.")
+            out.append(RatePage(**{**p, "columns": (), "rows": (), "blocks": joined}))
+            continue
+        if p["widths"]:
+            raise InputFileError(f"{where}: a list of ColumnWidths is only for a page listed on the 'Page Blocks' tab. "
+                                 f"Page {code} is not one; write one number or Equal, or leave it blank.")
+        for column, (block, column_where) in zip(p["columns"], column_blocks):
+            if column.ratebook_column == BLANK_COLUMN:
+                raise InputFileError(f"{column_where}: {BLANK_COLUMN} is only for a page listed on the 'Page Blocks' "
+                                     f"tab. Page {code} is not; clear it.")
+            if column.match_column:
+                raise InputFileError(f"{column_where}: MatchColumn is only for a page listed on the 'Page Blocks' "
+                                     f"tab. Page {code} is not; clear it.")
+            if block:
+                raise InputFileError(f"{column_where}: Block is only for a page listed on the 'Page Blocks' tab. "
+                                     f"Page {code} is not; clear it.")
         kinds = [tab for tab, filled in (("'Page Columns'", p["columns"]), ("'Page Rows'", p["rows"]),
                                          ("'Class Page Layout' / 'Class List'", code in layouts or code in classes))
                  if filled]
@@ -391,7 +576,31 @@ def _read_pages(wb) -> Tuple[RatePage, ...]:
                                  "its layout and classes on the 'Class Page Layout' and 'Class List' tabs (class rates).")
         if not p["rows"] and not p["ratebook_sheet"]:
             raise InputFileError(f"{where}: RatebookSheet is empty (which ratebook sheet does page {code} read?).")
+        if p["plain"] and not p["rows"]:
+            raise InputFileError(f"{where}: ListStyle Plain is only for a page of label | value lines (its lines on "
+                                 f"the 'Page Rows' tab). Page {code} is not one; clear its ListStyle.")
+        if p["list_headings"] and (not p["rows"] or p["plain"]):
+            raise InputFileError(f"{where}: LabelHeading / ValueHeading are only for a boxed page of label | value "
+                                 f"lines (its lines on the 'Page Rows' tab, ListStyle blank). Page {code} is not one; "
+                                 "clear them.")
+        if p["heading_style"] != "bold" and not (p["columns"] or p["list_headings"]):
+            raise InputFileError(f"{where}: HeadingStyle is only for a ratebook table page (its columns on the "
+                                 "'Page Columns' tab) or a list page with a LabelHeading and ValueHeading. "
+                                 f"Page {code} is neither; clear its HeadingStyle.")
+        if p["equal_widths"] and not p["columns"]:
+            raise InputFileError(f"{where}: ColumnWidths Equal is only for a ratebook table page (its columns on the "
+                                 f"'Page Columns' tab). Page {code} is not one; clear its ColumnWidths.")
+        if p["min_width"] and not p["columns"]:
+            raise InputFileError(f"{where}: a ColumnWidths number is only for a ratebook table page (its columns on "
+                                 f"the 'Page Columns' tab). Page {code} is not one; clear its ColumnWidths.")
+        if p["where_column"] and not any(not c.sheet or c.sheet == p["ratebook_sheet"] for c in p["columns"]):
+            raise InputFileError(f"{where}: WhereColumn / WhereValue pick rows of the RatebookSheet table of a ratebook "
+                                 f"table page (its columns on the 'Page Columns' tab). Page {code} has no such table; "
+                                 "clear them. (A list page has its own WhereColumn / WhereValue on 'Page Rows'.)")
         grid = None
+        if (code in layouts or code in classes) and "\n" in p["subtitle"]:
+            raise InputFileError(f"{where}: a page of class rates has a one-line Subtitle. Put further lines of text "
+                                 "in 'Text line' rows on the 'Class Page Layout' tab.")
         if code in layouts or code in classes:
             if code not in layouts:
                 raise InputFileError(f"FCP Input File: page {code} is on the 'Class List' tab but has no rows on the "
@@ -401,6 +610,95 @@ def _read_pages(wb) -> Tuple[RatePage, ...]:
                                      "classes on the 'Class List' tab.")
             grid = ClassGrid(classes=tuple(classes[code]), **layouts[code])
         out.append(RatePage(**{**p, "columns": tuple(p["columns"]), "rows": tuple(p["rows"]), "grid": grid}))
+    return tuple(out)
+
+
+def _read_page_blocks(wb, pages) -> Dict[str, list]:
+    """{PageCode: its blocks, top to bottom} from the 'Page Blocks' tab. A table is [block number,
+    [(sheet, text)]]: the rows with its Block number, which must follow one another."""
+    out: Dict[str, list] = {}
+    for n, rec in _rows(wb, "Page Blocks"):
+        where = f"FCP Input File, 'Page Blocks' tab, row {n}"
+        code, kind, text = _text(rec["PageCode"]), _text(rec["Type"]).casefold(), _text(rec["Text"])
+        sheet, column = _text(rec["RatebookSheet"]), _text(rec["RatebookColumn"])
+        if code not in pages:
+            raise InputFileError(f"{where}: PageCode {code!r} is not on the 'Rate Pages' tab.")
+        if kind not in _BLOCK_TYPES:
+            raise InputFileError(f"{where}: Type {_text(rec['Type'])!r} is not known. Write Value, Label, Text, "
+                                 "Table or Page break.")
+        blocks = out.setdefault(code, [])
+        if kind == "table":
+            block = value_key(_text(rec["Block"]))
+            if not block or not sheet:
+                raise InputFileError(f"{where}: a Table row needs a Block (the number its columns have on the 'Page "
+                                     "Columns' tab) and a RatebookSheet.")
+            if blocks and blocks[-1][0] == "table" and blocks[-1][1] == block:
+                blocks[-1][2].append((sheet, text))
+            elif any(b[0] == "table" and b[1] == block for b in blocks):
+                raise InputFileError(f"{where}: the rows of Block {block} must follow one another.")
+            else:
+                blocks.append(("table", block, [(sheet, text)]))
+            continue
+        if not text and kind != "page break":
+            raise InputFileError(f"{where}: Text is empty.")
+        if kind == "text":      # as typed: leading spaces indent a line, a last empty line leaves a blank row
+            text = str(rec["Text"]).replace("\r\n", "\n")
+        if kind == "value":
+            if not sheet or not column:
+                raise InputFileError(f"{where}: a Value row needs a RatebookSheet and a RatebookColumn.")
+            row = PageRow(label=text, ratebook_sheet=sheet, ratebook_column=column, value=None,
+                          number_format=_text(rec["NumberFormat"]) or "General")
+            blocks.append(("value", "", PageBlock("value", text, row=row)))
+        else:
+            if sheet or column:
+                raise InputFileError(f"{where}: a {kind.title()} row only prints its Text; clear RatebookSheet and "
+                                     "RatebookColumn.")
+            styles = {w.strip() for w in _text(rec["Block"]).casefold().split(",") if w.strip()}
+            if kind == "text" and styles - {"no gap", "bold"}:
+                raise InputFileError(f"{where}: on a Text row, Block is blank, 'No gap' (no blank row above it), "
+                                     "'Bold', or both with a comma between them.")
+            blocks.append((kind, "", PageBlock(kind, text, tight=kind == "text" and "no gap" in styles,
+                                               bold=kind == "text" and "bold" in styles)))
+    return out
+
+
+def _join_blocks(code: str, blocks: list, columns: list, column_blocks: list) -> Tuple[PageBlock, ...]:
+    """The page's PageBlocks, each table with the 'Page Columns' rows that carry its Block number."""
+    numbers = {b[1] for b in blocks if b[0] == "table"}
+    for column, (block, where) in zip(columns, column_blocks):
+        if block not in numbers:
+            raise InputFileError(f"{where}: page {code} is built from the 'Page Blocks' tab, so this column needs the "
+                                 "Block number of one of its Table rows there.")
+        if column.group_heading:
+            raise InputFileError(f"{where}: a column of a 'Page Blocks' page has no caption; clear GroupHeading.")
+        if bool(column.sheet) != bool(column.match_column):
+            raise InputFileError(f"{where}: on a 'Page Blocks' page, a column read from another sheet needs both "
+                                 "RatebookSheet and MatchColumn (the column of that sheet which names the row, such "
+                                 "as Option). Other columns take their sheet from the 'Page Blocks' tab: leave both "
+                                 "blank.")
+        if column.match_column and (column.show_only or column.row_order or column.print_as or column.range_to
+                                    or column.if_blank is not None or column.ratebook_column == TEXT_COLUMN):
+            raise InputFileError(f"{where}: a column with a MatchColumn is only looked up; clear its ShowOnly, "
+                                 "RowOrder, PrintAs, RangeTo and IfBlank.")
+    out = []
+    for kind, block, content in blocks:
+        if kind != "table":
+            out.append(content)
+            continue
+        mine = tuple(c for c, (b, _) in zip(columns, column_blocks) if b == block)
+        if not any(c.ratebook_column not in (TEXT_COLUMN, BLANK_COLUMN) for c in mine):
+            raise InputFileError(f"FCP Input File: Block {block} of page {code} has no ratebook columns on the "
+                                 "'Page Columns' tab.")
+        if any(c.ratebook_column == TEXT_COLUMN for c in mine) and not all(text for _, text in content):
+            raise InputFileError(f"FCP Input File, 'Page Blocks' tab: Block {block} of page {code} has a {TEXT_COLUMN} "
+                                 "column, so each of its Table rows needs a Text.")
+        if any(c.match_column for c in mine) and (mine[0].match_column or mine[0].ratebook_column == TEXT_COLUMN):
+            raise InputFileError(f"FCP Input File: Block {block} of page {code} looks values up, so its first column "
+                                 "must be the ratebook column that names each row (such as Option).")
+        out.append(PageBlock("table", columns=mine, sources=tuple(content)))
+    if out and "page break" in (out[0].kind, out[-1].kind):
+        raise InputFileError(f"FCP Input File, 'Page Blocks' tab: a Page break of page {code} must have something "
+                             "above it and below it.")
     return tuple(out)
 
 
@@ -516,8 +814,9 @@ def _read_class_list(wb, pages) -> Dict[str, list]:
 
 def _read_page_row(rec, page: dict, where: str) -> PageRow:
     """One 'Page Rows' line. Its value is either read from the ratebook (RatebookSheet + RatebookColumn;
-    a blank RatebookSheet means the page's own, from the 'Rate Pages' tab) or typed in Value: one or the
-    other, never both, so it is always clear where a printed number came from."""
+    a blank RatebookSheet means the page's own, from the 'Rate Pages' tab; WhereColumn + WhereValue
+    pick the row when the sheet has several) or typed in Value: one or the other, never both, so it
+    is always clear where a printed number came from."""
     label = _text(rec["Label"])
     sheet, column = _text(rec["RatebookSheet"]), _text(rec["RatebookColumn"])
     value = rec["Value"]
@@ -540,12 +839,77 @@ def _read_page_row(rec, page: dict, where: str) -> PageRow:
         if not sheet:
             raise InputFileError(f"{where}: RatebookSheet is empty for {label!r} (and page {page['code']} has none "
                                  "on the 'Rate Pages' tab either). Which ratebook sheet is its value in?")
+    where_column, where_value = _read_where(rec, repr(label), where)
+    if where_column and value is not None:
+        raise InputFileError(f"{where}: {label!r} is typed in Value, so it does not need WhereColumn / WhereValue "
+                             "(they pick a ratebook row). Clear them, or clear Value to read it from the ratebook.")
     return PageRow(label=label, ratebook_sheet=sheet if value is None else "",
                    ratebook_column=column if value is None else "", value=value,
-                   number_format=_text(rec["NumberFormat"]) or "General")
+                   number_format=_text(rec["NumberFormat"]) or "General",
+                   where_column=where_column, where_value=where_value)
+
+
+def _read_where(rec, what: str, where: str) -> Tuple[str, object]:
+    """The WhereColumn + WhereValue pair that picks ratebook rows: ("", None) when both are empty.
+    A FALSE / TRUE typed in Excel is a True/False cell, not text, so it is kept as it is read."""
+    column, value = _text(rec.get("WhereColumn")), rec.get("WhereValue")
+    if isinstance(value, str):
+        value = value.strip() or None
+    if not column and value is None:
+        return "", None
+    if not column or value is None:
+        missing, given = (("WhereColumn", "WhereValue") if not column else ("WhereValue", "WhereColumn"))
+        raise InputFileError(f"{where}: {missing} is empty for {what}. WhereColumn (a column heading in the "
+                             f"ratebook sheet) and WhereValue (its value in the row to read) go together: fill "
+                             f"in both, or clear {given}.")
+    if isinstance(value, (datetime, date, time)):
+        raise InputFileError(f"{where}: Excel turned the WhereValue for {what} into a date ({value}). "
+                             "Format the cell as Text and type it again.")
+    return column, value
 
 
 _RANGE = re.compile(r"(\d+)\s*(?:to|-|\u2013)\s*(\d+)", re.IGNORECASE)
+
+
+def _read_if_blank(raw, where) -> object:
+    """The IfBlank cell: a number or text to print where the ratebook cell is blank; None if empty."""
+    if isinstance(raw, str):
+        raw = raw.strip() or None
+    if isinstance(raw, (datetime, date, time)):
+        raise InputFileError(f"{where}: Excel turned the IfBlank value into a date ({raw}). Format the cell as "
+                             "Number or Text and type it again.")
+    return raw
+
+
+def _read_row_order(raw, where) -> Tuple[str, ...]:
+    """A RowOrder cell: blank (the ratebook's order), or the column's values top to bottom, separated
+    by commas, where the word "numbers" stands for every number, smallest first."""
+    if isinstance(raw, (datetime, date, time)):
+        raise InputFileError(f"{where}: Excel turned the RowOrder entry into a date ({raw}). Format the cell "
+                             "as Text and type it again.")
+    entries = {}                                   # as compared -> as typed, once each
+    for part in re.split(r"[,;\n]", _text(raw)):
+        if part.strip():
+            entries.setdefault(value_key(part), part.strip())
+    return tuple(entries.values())
+
+
+def _read_print_as(raw, where) -> Tuple[Tuple[str, str], ...]:
+    """A PrintAs cell: blank (print the ratebook value), or pairs "ratebook value = printed value"
+    separated by commas, e.g. 10000=25000, 25000=50000."""
+    pairs = {}                                     # as compared -> (ratebook value, printed value)
+    for part in re.split(r"[,;\n]", _text(raw)):
+        if not part.strip():
+            continue
+        value, sign, printed = (t.strip() for t in part.partition("="))
+        if not (value and sign and printed):
+            raise InputFileError(f"{where}: PrintAs entry {part.strip()!r} is not understood. Write each one as "
+                                 "ratebook value = printed value, separated by commas, with no commas inside a "
+                                 "number, for example 10000=25000, 25000=50000.")
+        if value_key(value) in pairs:
+            raise InputFileError(f"{where}: PrintAs lists {value} twice.")
+        pairs[value_key(value)] = (value, printed)
+    return tuple(pairs.values())
 
 
 def _read_show_only(raw, where) -> Optional[ShowOnly]:

@@ -10,9 +10,27 @@
 #     row 1   TITLE                    bold, underlined
 #     row 2   (blank)
 #     row 3   Sub-title                (a page without one moves the table up a row)
-#     row 4   column headings          bold (italic if HeadingItalic), boxed, centred
+#     row 4   column headings          bold (italic if HeadingItalic), boxed, centred;
+#                                      italic only on a page with HeadingStyle Italic
 #     row 5+  the table                boxed, centred, flush left on the page
 # with the same header, footer, fonts and margins (all set in the Input File).
+#
+# A table page may have more than one table: a column that names its own ratebook
+# sheet ('Page Columns', RatebookSheet) goes in a further table below, and a table
+# of one column is stretched across the first one's width (the LCM box under the
+# Crime Endorsement deductibles). Columns may share a caption (GroupHeading), and
+# a sheet name ending in * means the one ratebook sheet that starts that way.
+#
+# A column may put the rows in its own order (RowOrder): a ratebook sorts text such as
+# "100%" before "50%". Whole rows move, so a factor always stays with its own label.
+#
+# A column may print a stand-in (IfBlank, e.g. 9,999,999) where the ratebook cell
+# is blank, and a table's columns may all be made equally wide, or given a
+# narrowest width (ColumnWidths).
+#
+# A page may also pick rows by a column it does not print (WhereColumn /
+# WhereValue on 'Rate Pages'): the Basic and Broad cause of loss factor pages are
+# one row each of the same ratebook sheet.
 #
 # A page may show only some of its ratebook table's rows (ShowOnly on the Input
 # File's 'Page Columns' tab). What was left out, and any value the number format
@@ -21,8 +39,11 @@
 # A list page (the Input File's 'Page Rows' tab, e.g. IRPM) has no column
 # headings: its lines are "label | value", two boxed, centred cells, starting
 # where the headings would be. Each value comes from its own ratebook sheet
-# (the one value under its column) or is typed on the Input File; a typed value
-# is reported in the notes on every run, so it is not forgotten when it changes.
+# (the one value under its column, or the row WhereColumn / WhereValue pick) or
+# is typed on the Input File; a typed value is reported in the notes on every
+# run, so it is not forgotten when it changes. A Plain list page (ListStyle on
+# 'Rate Pages', e.g. RULE 8. MINIMUM PREMIUM) is laid out like a filed rule page:
+# title, sub-title and "Label:  value" lines with no blank rows and no boxes.
 #
 # A class page (the 'Class Page Layout' + 'Class List' tabs, e.g. 85. Basic Group
 # I Class Loss Costs) prints one block per class, a line per coverage, a column
@@ -38,6 +59,7 @@
 import logging
 import re
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from datetime import date
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -45,12 +67,14 @@ import pandas as pd
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.styles.borders import Border, Side
+from openpyxl.worksheet.pagebreak import Break
 from openpyxl.utils import get_column_letter
 
 from config.constants import (DATE_FMT, DETAIL_DATE_COL, DETAIL_DATE_ROW, DETAIL_SHEET,
                               DETAIL_STATE_COL, DETAIL_STATE_ROW, STATE_ABBREVIATIONS)
 from CP.CPRates import _text_px, _widen_print_area_for_titles      # same text measuring / print-area rule as CP
-from .fcp_config import ClassGrid, FCPConfig, PageRow, RateColumn, RatePage, value_key, whole_number
+from .fcp_config import (ROW_ORDER_NUMBERS, TEXT_COLUMN, BLANK_COLUMN, PageBlock, ClassGrid, FCPConfig, PageColumn, PageRow, RateColumn,
+                         RatePage, value_key, whole_number)
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +82,34 @@ TITLE_ROW, SUBTITLE_ROW = 1, 3                      # row 2 is the blank spacer
 _HEADER_SEARCH_ROWS = 40                            # how far down a ratebook sheet to look for the headings
 _FOOTER_LINE_INCHES = 0.14                          # one 8pt footer line, with leading (as CP)
 _PAPER_INCHES = (8.5, 11.0)                         # portrait letter
+_TABLE_GAP = 3                                      # blank rows between two tables on a page, as filed
 _SMALLEST_PRINT = 0.5                               # below this print scale a one-page table is hard to read
+
+
+def subtitle_row(page: RatePage) -> int:
+    """Row of the sub-title: under the blank spacer row, or right under the title on a Plain page."""
+    return TITLE_ROW + 1 if page.plain or page.together else SUBTITLE_ROW
+
+
+def subtitle_lines(page: RatePage) -> List[str]:
+    """The sub-title's rows: usually one; a Subtitle typed on several lines (Alt+Enter) is one row per
+    line, an empty line leaving a blank row (the text above the Milk Contamination table)."""
+    return page.subtitle.split("\n") if page.subtitle else []
 
 
 def heading_row(page: RatePage) -> int:
     """Row of the column headings (a list page's first line, as it has no headings): under the
     sub-title, or in its place when the page has none (so the table is always one blank row
-    below the text above it)."""
-    return SUBTITLE_ROW + 1 if page.subtitle else SUBTITLE_ROW
+    below the text above it). A Plain page has no blank rows: its lines follow the text above."""
+    if page.plain:
+        return TITLE_ROW + 1 + len(subtitle_lines(page))
+    return SUBTITLE_ROW + len(subtitle_lines(page))
+
+
+def table_heading_row(page: RatePage) -> int:
+    """Row of the first table's column headings: one lower when its columns have a caption."""
+    captioned = bool(page.tables) and any(c.group_heading for c in page.tables[0][1])
+    return heading_row(page) + captioned
 
 
 def note(notes: Optional[List[dict]], level: str, text: str) -> None:
@@ -109,8 +153,27 @@ def get_rate_book_info(ratebook: pd.ExcelFile) -> RatebookInfo:
 def missing_sheets(ratebook, pages: Iterable[RatePage]) -> List[Tuple[str, str]]:
     """(page tab, ratebook sheet) for every sheet a page reads that this ratebook does not have.
     ratebook: the opened ratebook, or just its sheet names (the app has those from inspect_ratebook)."""
-    names = set(getattr(ratebook, "sheet_names", ratebook))
-    return [(p.tab, sheet) for p in pages for sheet in p.sheets if sheet not in names]
+    names = list(getattr(ratebook, "sheet_names", ratebook))
+    return [(p.tab, sheet) for p in pages for sheet in p.sheets if not _matching(names, sheet)]
+
+
+def _matching(names: Iterable[str], sheet: str) -> List[str]:
+    """The ratebook sheets an Input File sheet name means: that one, or with a trailing * every one
+    that starts that way (for a long name that Excel cuts off at 31 characters). A space at either
+    end of a ratebook tab name is ignored: a name cut off just after a word can end in one, which
+    cannot be seen on the tab or typed on the Input File."""
+    if sheet.endswith("*"):
+        return [n for n in names if n.startswith(sheet[:-1])]
+    return [sheet] if sheet in names else [n for n in names if n.strip() == sheet]
+
+
+def _read_sheet(ratebook: pd.ExcelFile, sheet: str, page: RatePage) -> pd.DataFrame:
+    """A ratebook sheet as it is, without headers."""
+    found = _matching(ratebook.sheet_names, sheet)
+    if len(found) > 1:
+        raise ValueError(f"'{sheet}' (for the {page.tab} page) matches {len(found)} ratebook sheets: "
+                         f"{_some(found, 6)}. Write the one to read, in full, on the FCP Input File.")
+    return pd.read_excel(ratebook, sheet_name=found[0] if found else sheet, header=None, dtype=object)
 
 
 def _clean(v):
@@ -136,29 +199,177 @@ def _as_number(v, number_format: str):
     return v
 
 
-def read_table(ratebook: pd.ExcelFile, page: RatePage, notes: Optional[List[dict]] = None) -> pd.DataFrame:
-    """The page's columns from its ratebook sheet, headed with the rate-page headings.
+def read_tables(ratebook: pd.ExcelFile, page: RatePage,
+                notes: Optional[List[dict]] = None) -> List[Tuple[Tuple[PageColumn, ...], pd.DataFrame]]:
+    """The page's tables (see RatePage.tables): (columns, their values headed with the rate-page headings)."""
+    tables = [(cols, _read_table(ratebook, page, sheet, cols, notes)) for sheet, cols in page.tables]
+    for (sheet, _), (cols, table) in zip(page.tables[1:], tables[1:]):
+        if len(cols) == 1 and len(table) > 1:      # a lone box such as the LCM is expected to hold one value
+            note(notes, "warning", f"{page.tab}: the '{sheet}' sheet has {len(table)} values for "
+                                   f"{_one_line(cols[0].heading)}, and all are printed. Check the ratebook.")
+    return tables
+
+
+def _read_table(ratebook: pd.ExcelFile, page: RatePage, sheet: str, columns: Tuple[PageColumn, ...],
+                notes: Optional[List[dict]]) -> pd.DataFrame:
+    """One table's columns from its ratebook sheet, headed with the rate-page headings.
 
     The heading row is found by name (the row that has every RatebookColumn), so it does not
     matter how many description rows the ratebook has above the table. A column with a ShowOnly
     keeps only the rows it lists; what it leaves out goes into notes."""
-    where = f"the '{page.ratebook_sheet}' sheet (for the {page.tab} page)"
-    raw = pd.read_excel(ratebook, sheet_name=page.ratebook_sheet, header=None, dtype=object)
-    wanted = [c.ratebook_column for c in page.columns]
-    i, positions = _find_columns(raw, wanted, where, "Page Columns")
-    rows = [[_as_number(_clean(v), col.number_format) for v, col in zip(r, page.columns)]
-            for r in raw.iloc[i + 1:, positions].itertuples(index=False)]
-    rows = [r for r in rows if any(v is not None for v in r)]
-    if not rows:
+    where = f"the '{sheet}' sheet (for the {page.tab} page)"
+    raw = _read_sheet(ratebook, sheet, page)
+    wanted = [c.ratebook_column for c in columns]
+    pick = page.where_column if sheet == page.ratebook_sheet else ""   # WhereColumn is for the page's own sheet
+    tops = [c.range_to for c in columns if c.range_to]    # read too: the upper ends of the range columns
+    if any(c.where_column for c in columns):
+        cells = _cross_table(raw, page, columns, sheet, where, notes)
+    else:
+        i, positions = _find_columns(raw, wanted + tops + ([pick] if pick else []), where,
+                                     "Rate Pages" if pick else "Page Columns")
+        cells = [[_clean(v) for v in r] for r in raw.iloc[i + 1:, positions].itertuples(index=False, name=None)]
+    if tops:
+        _join_ranges(cells, page, columns, sheet, notes)
+    found = [([_as_number(v, col.number_format) for v, col in zip(r, columns)],
+              r[-1] if pick else None)
+             for r in cells]
+    found = [(r, key) for r, key in found if any(v is not None for v in r)]
+    if not found:
         raise ValueError(f"There are no values under the column(s) {', '.join(wanted)} in {where}.")
-    rows = _show_only(rows, page, where, notes)
-    return pd.DataFrame(rows, columns=[c.heading for c in page.columns], dtype=object)
+    rows = _picked_rows(found, page, where, notes) if pick else [r for r, _ in found]
+    if pick and len(columns) == 1 and len(rows) > 1:       # a lone box such as a factor is expected to hold one value
+        note(notes, "warning", f"{page.tab}: {len(rows)} rows of the '{sheet}' sheet have {pick} = "
+                               f"{_typed(page.where_value)}, and all are printed. Check the ratebook.")
+    rows = _show_only(rows, page, columns, sheet, where, notes)
+    _fill_blanks(rows, page, columns, notes)
+    _order_rows(rows, page, columns, sheet, notes)
+    _print_as(rows, page, columns, sheet, notes)          # last: the rules above see the ratebook's values
+    return pd.DataFrame(rows, columns=[c.heading for c in columns], dtype=object)
 
 
-def _show_only(rows, page: RatePage, where: str, notes: Optional[List[dict]]):
+def _cross_table(raw: pd.DataFrame, page: RatePage, columns, sheet: str, where: str,
+                 notes: Optional[List[dict]]) -> list:
+    """The rows of a cross table: one for each combination of the columns without a WhereColumn (the
+    Inside and Outside limits), in the order the ratebook first has it. Each column with a WhereColumn
+    takes its value from that combination's row where WhereColumn is WhereValue (the Office factor).
+    A combination a column has no single value for stops the build rather than print a blank or a guess."""
+    keys = [k for k, c in enumerate(columns) if not c.where_column]
+    crossed = [k for k, c in enumerate(columns) if c.where_column]
+    wanted = [c.ratebook_column for c in columns] + [columns[k].where_column for k in crossed]
+    i, positions = _find_columns(raw, wanted, where, "Page Columns")
+    rows: Dict[tuple, list] = {}
+    matched: Dict[int, Dict[str, str]] = {k: {} for k in crossed}    # column -> the ratebook values it took
+    unused: Dict[str, str] = {}
+    for data in raw.iloc[i + 1:, positions].itertuples(index=False, name=None):
+        cells = [_clean(v) for v in data]
+        key_values = [_as_number(cells[k], columns[k].number_format) for k in keys]
+        if all(v is None for v in key_values):
+            continue
+        key = tuple(value_key(v) for v in key_values)
+        for n, k in enumerate(crossed):
+            picked = cells[len(columns) + n]
+            if picked is None or not fnmatchcase(value_key(picked), value_key(columns[k].where_value)):
+                if picked is not None:
+                    unused.setdefault(value_key(picked), _typed(picked))
+                continue
+            matched[k][value_key(picked)] = _typed(picked)
+            row = rows.get(key)
+            if row is None:
+                row = rows[key] = [None] * len(columns)
+                for at, v in zip(keys, key_values):
+                    row[at] = v
+            value = _as_number(cells[k], columns[k].number_format)
+            if row[k] is not None and value != row[k]:
+                raise ValueError(f"{where[0].upper()}{where[1:]} has different values for "
+                                 f"{columns[k].where_column} {_typed(picked)} at {', '.join(_typed(v) for v in key_values)} "
+                                 f"({_typed(row[k])}, {_typed(value)}). Check the ratebook.")
+            row[k] = value
+    taken = {key for found in matched.values() for key in found}
+    for k in crossed:
+        col = columns[k]
+        if len(matched[k]) != 1:
+            has = ", ".join(dict.fromkeys([*(v for m in matched.values() for v in m.values()), *unused.values()]))
+            what = "no" if not matched[k] else f"more than one ({', '.join(matched[k].values())})"
+            raise ValueError(f"{where[0].upper()}{where[1:]} has {what} {col.where_column} like '{col.where_value}' for "
+                             f"the {_one_line(col.heading)} column. It has: {has}. Set that column's WhereValue on the "
+                             "FCP Input File's 'Page Columns' tab to one of these.")
+    for k in crossed:
+        gaps = [", ".join(_typed(row[at]) for at in keys) for row in rows.values() if row[k] is None]
+        if gaps:
+            raise ValueError(f"{where[0].upper()}{where[1:]} has no {_one_line(columns[k].heading)} value at "
+                             f"{'; '.join(gaps[:5])}{' and more' if len(gaps) > 5 else ''} "
+                             f"({', '.join(_one_line(columns[at].heading) for at in keys)}). Check the ratebook.")
+    left = [name for key, name in unused.items() if key not in taken]
+    if left:
+        note(notes, "warning", f"{page.tab}: the '{sheet}' sheet also has {columns[crossed[0]].where_column} "
+                               f"{_some(left)}, which has no column on the page, so it is not printed.")
+    return list(rows.values())
+
+
+def _join_ranges(cells, page: RatePage, columns, sheet: str, notes: Optional[List[dict]]) -> None:
+    """Replace the bottom of each RangeTo column's range, in cells (the columns, then one top per
+    range column), with the text the page prints: "5,000,000 and less" for the first range (from 0
+    or blank), "5,000,001 - 10,000,000", and "75,000,001 and greater" where the top is blank. The
+    commas are typed into the text, so they do not depend on the PC's regional setting; a
+    NumberFormat without a comma leaves them out. A range that does not follow on from the one
+    above it, or an open end above the last row, is printed as it is and warned about."""
+    top_at = len(columns)
+    for c, col in enumerate(columns):
+        if not col.range_to:
+            continue
+        commas = "," in col.number_format or col.number_format == "General"
+
+        def shown(n):
+            n = int(n) if float(n).is_integer() else n
+            return f"{n:,}" if commas else str(n)
+
+        previous, open_rows, gaps, last = None, [], [], None
+        for k, row in enumerate(cells):
+            if row[c] is None and row[top_at] is None:
+                continue                                  # an empty line of the sheet
+            low, high = (None if v is None else _number_in(v) for v in (row[c], row[top_at]))
+            if (low is None and row[c] is not None) or (high is None and row[top_at] is not None) or (
+                    not low and high is None):
+                raise ValueError(f"The '{sheet}' sheet (for the {page.tab} page) has a range that cannot be read: "
+                                 f"{col.ratebook_column} {row[c]!r}, {col.range_to} {row[top_at]!r}.")
+            if not low:                                   # from 0, or from nothing
+                text = f"{shown(high)} and less"
+            elif high is None:
+                text = f"{shown(low)} and greater"
+                open_rows.append(k)
+            else:
+                text = f"{shown(low)} - {shown(high)}"
+            if previous is not None and low != previous + 1:
+                gaps.append(text)
+            previous, last, row[c] = high, k, text
+        if gaps or any(k != last for k in open_rows):
+            what = f"the range(s) {', '.join(gaps[:4])} do not follow on from the one above" if gaps else (
+                "a range above the last one has no upper end")
+            note(notes, "warning", f"{page.tab}: in the '{sheet}' sheet, {what}. They are printed as the "
+                                   "ratebook has them; check it.")
+        top_at += 1
+
+
+def _picked_rows(found, page: RatePage, where: str, notes: Optional[List[dict]]) -> list:
+    """The rows whose WhereColumn holds the page's WhereValue ('Rate Pages' tab); found is
+    [(printed values, that column's value)]. No such row stops the build: the page would be empty."""
+    wanted = value_key(page.where_value)
+    rows = [r for r, key in found if key is not None and value_key(key) == wanted]
+    if not rows:
+        have = _some(dict.fromkeys(_typed(key) for _, key in found if key is not None), 8) or "nothing"
+        raise ValueError(f"No row of {where} has {page.where_column} = {_typed(page.where_value)} (it has: {have}). "
+                         "Check the WhereColumn / WhereValue on the FCP Input File's 'Rate Pages' tab.")
+    if len(found) > len(rows):
+        note(notes, "info", f"{page.tab}: shows only the row(s) where {page.where_column} is "
+                            f"{_typed(page.where_value)}; {len(found) - len(rows)} other row(s) of the sheet are not "
+                            "printed (WhereColumn / WhereValue on the Input File's 'Rate Pages' tab).")
+    return rows
+
+
+def _show_only(rows, page: RatePage, columns, sheet: str, where: str, notes: Optional[List[dict]]):
     """The rows every ShowOnly of the page keeps. Says which values were left out, and which
     listed values the ratebook does not have (a code missing from the rate page must be seen)."""
-    for c, col in enumerate(page.columns):
+    for c, col in enumerate(columns):
         rule = col.show_only
         if rule is None:
             continue
@@ -179,9 +390,110 @@ def _show_only(rows, page: RatePage, where: str, notes: Optional[List[dict]]):
                         key=lambda v: (whole_number(v) is None, whole_number(v) or 0, v))
         if absent:
             note(notes, "warning", f"{page.tab}: the Input File lists {col.heading} {', '.join(absent)}, "
-                                   f"but the ratebook's '{page.ratebook_sheet}' sheet has no such row.")
+                                   f"but the ratebook's '{sheet}' sheet has no such row.")
         rows = kept
     return rows
+
+
+def _fill_blanks(rows, page: RatePage, columns, notes: Optional[List[dict]]) -> None:
+    """Print a column's IfBlank where its ratebook cell is blank (the open-ended last range has no
+    Maximum in the ratebook; the filed page prints 9,999,999). It is a typed value, so every run
+    says where it went; a blank above the last row may be a gap in the ratebook, so that warns."""
+    for c, col in enumerate(columns):
+        if col.if_blank is None:
+            continue
+        blank = [i for i, r in enumerate(rows) if r[c] is None]
+        if not blank:
+            continue
+        value = _as_number(_clean(col.if_blank), col.number_format)
+        for i in blank:
+            rows[i][c] = value
+        where_to = "the last row" if blank == [len(rows) - 1] else f"table row(s) {_some(i + 1 for i in blank)}"
+        gap = blank != [len(rows) - 1]
+        note(notes, "warning" if gap else "info",
+             f"{page.tab}: the ratebook has no {_one_line(col.heading)} in {where_to}, so "
+             f"{_shown(value, col.number_format)} is printed there (IfBlank on the Input File's 'Page Columns' tab)."
+             + (" Only the last row is expected to be blank: check the ratebook." if gap else ""))
+
+
+_NUMBER_TEXT = re.compile(r"(-?(?:\d[\d,]*)(?:\.\d+)?)\s*(%?)")     # "50%", "1,000", "0.5"
+
+
+def _number_in(v) -> Optional[float]:
+    """The number a value stands for, for sorting: 50 for 50, 0.5 for the text "50%". None for words."""
+    if _is_number(v):
+        return v
+    m = _NUMBER_TEXT.fullmatch(v) if isinstance(v, str) else None
+    return float(m.group(1).replace(",", "")) / (100 if m.group(2) else 1) if m else None
+
+
+def _order_rows(rows, page: RatePage, columns, sheet: str, notes: Optional[List[dict]]) -> None:
+    """Put a table's rows in a column's RowOrder (a ratebook lists text such as "100%" before "50%").
+    Whole rows move, so every value stays with the others of its ratebook row. A value the order does
+    not mention is not dropped: it goes to the bottom, and is reported."""
+    for c, col in reversed(list(enumerate(columns))):       # the leftmost RowOrder has the last word
+        if not col.row_order:
+            continue
+        places = {value_key(entry): i for i, entry in enumerate(col.row_order)}
+        numbers = places.get(ROW_ORDER_NUMBERS)
+
+        def place(row):
+            v = row[c]
+            if v is not None and value_key(v) in places:
+                return places[value_key(v)], 0
+            n = _number_in(v)
+            if numbers is not None and n is not None:
+                return numbers, n
+            return len(places), 0
+
+        rows.sort(key=place)                                # stable: ties keep the ratebook's order
+        heading = _one_line(col.heading)
+        unplaced = [r[c] for r in rows if place(r)[0] == len(places)]
+        if unplaced:
+            shown = _some("(blank)" if v is None else v for v in unplaced)
+            note(notes, "warning", f"{page.tab}: {heading} {shown} is not in the RowOrder on the Input File's "
+                                   "'Page Columns' tab, so it is printed at the bottom. Add it where it belongs.")
+        have = {value_key(r[c]) for r in rows if r[c] is not None}
+        absent = [e for e in col.row_order if value_key(e) != ROW_ORDER_NUMBERS and value_key(e) not in have]
+        if absent:
+            note(notes, "warning", f"{page.tab}: the Input File's RowOrder lists {heading} {', '.join(absent)}, "
+                                   f"but the ratebook's '{sheet}' sheet has no such row.")
+
+
+def _print_as(rows, page: RatePage, columns, sheet: str, notes: Optional[List[dict]]) -> None:
+    """A column with a PrintAs prints what is typed beside its ratebook value instead of the value
+    (the aggregate limit that goes with each occurrence limit, which the ratebook does not have). A
+    value with nothing typed for it stops the build rather than print a guess; the typed pairs are
+    reported on every run, so they are never carried into a new filing unnoticed."""
+    for c, col in enumerate(columns):
+        if not col.print_as:
+            continue
+        typed = {value_key(value): printed for value, printed in col.print_as}
+        starts = [key for key in typed if key.endswith("*")]
+
+        def entry(v):
+            """The PrintAs entry (as compared) for a ratebook value: its own, else one ending in * that it starts with."""
+            key = value_key(v)
+            return key if key in typed else next((s for s in starts if key.startswith(s[:-1])), None)
+
+        heading = _one_line(col.heading)
+        found = [r[c] for r in rows]
+        unknown = [v for v in found if v is None or entry(v) is None]
+        if unknown:
+            raise ValueError(f"The {page.tab} page has no {heading} for {col.ratebook_column} "
+                             f"{_some('(blank)' if v is None else _typed(v) for v in unknown)} (from the '{sheet}' "
+                             "sheet). Add it to that column's PrintAs on the FCP Input File's 'Page Columns' tab.")
+        for r in rows:
+            r[c] = _as_number(typed[entry(r[c])], col.number_format)
+        have = {entry(v) for v in found}
+        unused = [value for value, _ in col.print_as if value_key(value) not in have]
+        if unused:
+            note(notes, "warning", f"{page.tab}: the {heading} PrintAs lists {col.ratebook_column} "
+                                   f"{', '.join(unused)}, but the ratebook's '{sheet}' sheet has no such row.")
+        used = ", ".join(dict.fromkeys(f"{_typed(v)} = {_shown(r[c], col.number_format)}" for v, r in zip(found, rows)))
+        note(notes, "info", f"{page.tab}: {heading} is typed on the Input File's 'Page Columns' tab (PrintAs), not "
+                            f"read from the ratebook ({col.ratebook_column} = {heading}: {used}). "
+                            "Check it is still right.")
 
 
 def _find_columns(raw: pd.DataFrame, wanted: List[str], where: str, input_tab: str) -> Tuple[int, List[int]]:
@@ -192,9 +504,11 @@ def _find_columns(raw: pd.DataFrame, wanted: List[str], where: str, input_tab: s
         names = [str(_clean(v) or "") for v in raw.iloc[i]]
         if all(w in names for w in wanted):
             return i, [names.index(w) for w in wanted]
+    entries = {"Class Page Layout": "RatebookName", "Page Rows": "RatebookColumn / WhereColumn",
+               "Rate Pages": "WhereColumn (and 'Page Columns' RatebookColumn)"}.get(input_tab,
+                                                                                                    "RatebookColumn")
     raise ValueError(f"Could not find the column(s) {', '.join(wanted)} in {where}. "
-                     f"Check the {'RatebookName' if input_tab == 'Class Page Layout' else 'RatebookColumn'} "
-                     f"entries on the FCP Input File's '{input_tab}' tab.")
+                     f"Check the {entries} entries on the FCP Input File's '{input_tab}' tab.")
 
 
 def read_list(ratebook: pd.ExcelFile, page: RatePage,
@@ -209,31 +523,131 @@ def read_list(ratebook: pd.ExcelFile, page: RatePage,
             note(notes, "info", f"{page.tab}: {row.label} is {_shown(value, row.number_format)}, typed on the "
                                 "Input File's 'Page Rows' tab (not read from the ratebook). Check it is still right.")
         else:
-            value = _read_one_value(ratebook, page, row, sheets)
+            value = _read_one_value(ratebook, page, row, sheets, notes)
         lines.append((row, value))
     return lines
 
 
-def _read_one_value(ratebook: pd.ExcelFile, page: RatePage, row: PageRow, sheets: Dict[str, pd.DataFrame]):
+def _read_one_value(ratebook: pd.ExcelFile, page: RatePage, row: PageRow, sheets: Dict[str, pd.DataFrame],
+                    notes: Optional[List[dict]] = None, input_tab: str = "Page Rows"):
     """The value under row.ratebook_column in its ratebook sheet. Such a sheet holds one value
-    (IRPMMaximumCredit: Constant Y, MaximumCredit -50); if it holds different values the page
-    could print the wrong one, so that stops the build instead of guessing."""
-    where = f"the '{row.ratebook_sheet}' sheet (for {row.label} on the {page.tab} page)"
+    (IRPMMaximumCredit: Constant Y, MaximumCredit -50), or one per row, and then WhereColumn /
+    WhereValue pick the row (PolicyMinimumPremium_Ext: PERP Indicator FALSE 1000, TRUE 2500); the
+    other rows' values are reported in notes. Different values left to choose from could print
+    the wrong one, so they stop the build instead of guessing."""
+    label = _one_line(row.label).rstrip(":")
+    where = f"the '{row.ratebook_sheet}' sheet (for {label} on the {page.tab} page)"
     if row.ratebook_sheet not in sheets:
-        sheets[row.ratebook_sheet] = pd.read_excel(ratebook, sheet_name=row.ratebook_sheet, header=None, dtype=object)
+        sheets[row.ratebook_sheet] = _read_sheet(ratebook, row.ratebook_sheet, page)
     raw = sheets[row.ratebook_sheet]
-    i, (pos,) = _find_columns(raw, [row.ratebook_column], where, "Page Rows")
-    values = [_as_number(_clean(v), row.number_format) for v in raw.iloc[i + 1:, pos]]
-    values = [v for v in values if v is not None]
-    if not values:
+    wanted = [row.ratebook_column] + ([row.where_column] if row.where_column else [])
+    i, positions = _find_columns(raw, wanted, where, input_tab)
+    pairs = [(_as_number(_clean(v), row.number_format), _clean(k) if row.where_column else None)
+             for v, k in zip(raw.iloc[i + 1:, positions[0]], raw.iloc[i + 1:, positions[-1]])]
+    pairs = [(v, k) for v, k in pairs if v is not None]
+    if not pairs:
         raise ValueError(f"There is no value under {row.ratebook_column} in {where}.")
-    distinct = list(dict.fromkeys(values))
+    if row.where_column:
+        wanted_key = value_key(row.where_value)
+        picked = [v for v, k in pairs if k is not None and value_key(k) == wanted_key]
+        if not picked:
+            have = _some(dict.fromkeys(_typed(k) for _, k in pairs if k is not None), 8) or "nothing"
+            raise ValueError(f"No row of {where} has {row.where_column} = {_typed(row.where_value)} (it has: {have}). "
+                             "Check the WhereColumn / WhereValue on the FCP Input File's 'Page Rows' tab.")
+        others = [f"{row.where_column} {_typed(k)}: {_shown(v, row.number_format)}"
+                  for v, k in pairs if k is None or value_key(k) != wanted_key]
+        if others:
+            note(notes, "info", f"{page.tab}: {label} is the '{row.ratebook_sheet}' value where {row.where_column} is "
+                                f"{_typed(row.where_value)}. Not printed: {_some(dict.fromkeys(others), 6)} (as set by "
+                                "WhereColumn / WhereValue on the Input File's 'Page Rows' tab).")
+    else:
+        picked = [v for v, _ in pairs]
+    distinct = list(dict.fromkeys(picked))
     if len(distinct) > 1:
+        which = f" where {row.where_column} is {_typed(row.where_value)}" if row.where_column else ""
+        fix = ("the WhereColumn / WhereValue" if row.where_column else
+               "the RatebookSheet / RatebookColumn, or fill in WhereColumn / WhereValue to pick one row,")
         raise ValueError(f"{where[0].upper()}{where[1:]} has {len(distinct)} different values under "
-                         f"{row.ratebook_column} ({', '.join(str(v) for v in distinct[:6])}), but the page prints "
-                         f"one. Check the ratebook, or the RatebookSheet / RatebookColumn on the FCP Input File's "
-                         "'Page Rows' tab.")
+                         f"{row.ratebook_column}{which} ({', '.join(str(v) for v in distinct[:6])}), but the page "
+                         f"prints one. Check the ratebook, or {fix} on the FCP Input File's '{input_tab}' tab.")
     return distinct[0]
+
+
+def read_blocks(ratebook: pd.ExcelFile, page: RatePage,
+                notes: Optional[List[dict]] = None) -> List[Tuple[PageBlock, object]]:
+    """A page of blocks: (block, what it prints): a value block's number, a table block's rows (those
+    of its sheets one after another, with its Text in a "(text)" column), otherwise None."""
+    sheets: Dict[str, pd.DataFrame] = {}
+    out = []
+    for block in page.blocks:
+        content = None
+        if block.kind == "value":
+            content = _read_one_value(ratebook, page, block.row, sheets, notes, "Page Blocks")
+        elif block.kind == "table":
+            read = tuple(c for c in block.columns
+                         if c.ratebook_column not in (TEXT_COLUMN, BLANK_COLUMN) and not c.match_column)
+            content = []
+            for sheet, text in block.sources:
+                said: List[dict] = []
+                table = _read_table(ratebook, page, sheet, read, said)
+                if notes is not None:            # sheets stacked in one table often say the same thing: once
+                    notes.extend(n for n in said if n not in notes)
+                for values in table.itertuples(index=False, name=None):
+                    values = iter(values)
+                    content.append([text if c.ratebook_column == TEXT_COLUMN
+                                    else None if c.match_column or c.ratebook_column == BLANK_COLUMN
+                                    else next(values) for c in block.columns])
+            for k, col in enumerate(block.columns):
+                if col.match_column:
+                    _look_up(ratebook, page, col, k, content, sheets, notes)
+        out.append((block, content))
+    return out
+
+
+def _look_up(ratebook: pd.ExcelFile, page: RatePage, col: PageColumn, k: int, rows: List[list],
+             sheets: Dict[str, pd.DataFrame], notes: Optional[List[dict]]) -> None:
+    """Fill column k of a block table from the column's own sheet: each row takes the value whose
+    MatchColumn holds the row's first value (the Maximum of the Gold option). A row the sheet has no
+    single value for stops the build rather than print a blank or a guess."""
+    heading = _one_line(col.heading)
+    where = f"the '{col.sheet}' sheet (for {heading} on the {page.tab} page)"
+    if col.sheet not in sheets:
+        sheets[col.sheet] = _read_sheet(ratebook, col.sheet, page)
+    raw = sheets[col.sheet]
+    i, (key_at, value_at) = _find_columns(raw, [col.match_column, col.ratebook_column], where, "Page Columns")
+    found: Dict[str, list] = {}
+    names: Dict[str, str] = {}
+    for key, value in zip(raw.iloc[i + 1:, key_at], raw.iloc[i + 1:, value_at]):
+        key, value = _clean(key), _as_number(_clean(value), col.number_format)
+        if key is None or value is None:
+            continue
+        names[value_key(key)] = _typed(key)
+        values = found.setdefault(value_key(key), [])
+        if value not in values:
+            values.append(value)
+    used = set()
+    for row in rows:
+        values = found.get(value_key(row[0]), [])
+        if len(values) != 1:
+            has = "no" if not values else f"{len(values)} different"
+            raise ValueError(f"{where[0].upper()}{where[1:]} has {has} {col.ratebook_column} for "
+                             f"{col.match_column} {_typed(row[0])}. Check the ratebook, or that column's row on the "
+                             "FCP Input File's 'Page Columns' tab.")
+        row[k] = values[0]
+        used.add(value_key(row[0]))
+    unused = [names[key] for key in found if key not in used]
+    if unused:
+        note(notes, "warning", f"{page.tab}: the '{col.sheet}' sheet also has {col.match_column} {_some(unused)}, "
+                               f"which the table does not list, so its {heading} is not printed. Check the ratebook.")
+
+
+def _typed(v) -> str:
+    """A ratebook or Input File value as Excel shows it in a message: FALSE (not False), 31 (not 31.0)."""
+    if isinstance(v, bool):
+        return str(v).upper()
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
 
 
 def _some(items: Iterable, limit: int = 12) -> str:
@@ -249,7 +663,7 @@ def read_class_rates(ratebook: pd.ExcelFile, page: RatePage,
     printed cell stop the build: the page could only show one of them, and it might be the wrong one."""
     grid = page.grid
     where = f"the '{page.ratebook_sheet}' sheet (for the {page.tab} page)"
-    raw = pd.read_excel(ratebook, sheet_name=page.ratebook_sheet, header=None, dtype=object)
+    raw = _read_sheet(ratebook, page.ratebook_sheet, page)
     wanted = [grid.class_column, grid.coverage_column, grid.construction_column, grid.rate_column]
     i, positions = _find_columns(raw, wanted, where, "Class Page Layout")
 
@@ -347,8 +761,9 @@ def build_workbook(ratebook: pd.ExcelFile, info: RatebookInfo, pages: Iterable[R
     for page in pages:
         say(f"Building {page.tab}")
         try:
-            read, write = ((read_class_rates, write_class_page) if page.grid else
-                           (read_list, write_list_page) if page.is_list else (read_table, write_page))
+            read, write = ((read_blocks, write_blocks_page) if page.blocks else
+                           (read_class_rates, write_class_page) if page.grid else
+                           (read_list, write_list_page) if page.is_list else (read_tables, write_page))
             content = read(ratebook, page, notes)
         except ValueError:
             raise
@@ -364,47 +779,203 @@ def build_workbook(ratebook: pd.ExcelFile, info: RatebookInfo, pages: Iterable[R
     return wb
 
 
-def write_page(ws, page: RatePage, table: pd.DataFrame, cfg: FCPConfig,
+def write_page(ws, page: RatePage, tables: List[Tuple[Tuple[PageColumn, ...], pd.DataFrame]], cfg: FCPConfig,
                notes: Optional[List[dict]] = None) -> None:
-    """Title, sub-title and the boxed table (see the layout at the top of this file)."""
+    """Title, sub-title and the boxed table or tables (see the layout at the top of this file)."""
     s = _styles(cfg)
     _write_titles(ws, page, s)
+    across = len(tables[0][0])                       # a one-column table below is stretched to this width
+    widths = [0] * max(len(cols) for cols, _ in tables)
+    captions, heights = [], {}                       # captions: (first column, last column, text)
     top = heading_row(page)
-    widths = []
-    for c, col in enumerate(page.columns, start=1):
-        cell = ws.cell(top, c, col.heading)
-        cell.font, cell.border, cell.alignment = s["heading"], s["box"], s["center"]
-        longest = len(col.heading)
-        values = list(table.iloc[:, c - 1])
-        for r, value in enumerate(values, start=top + 1):
-            cell = ws.cell(r, c, value)
-            cell.font, cell.border, cell.alignment = s["font"], s["box"], s["center"]
-            cell.number_format = col.number_format
-            longest = max(longest, len(_shown(value, col.number_format)))
-        widths.append(longest)
-        _check_format(notes, page, f"the {col.heading} column's", values, col.number_format, "Page Columns")
+    for k, (columns, table) in enumerate(tables):
+        span = across if k and len(columns) == 1 else 1
+        if k:
+            top = ws.max_row + 1 + _TABLE_GAP
+        if any(col.group_heading for col in columns):
+            c = 0
+            while c < len(columns):
+                text, end = columns[c].group_heading, c
+                while text and end + 1 < len(columns) and columns[end + 1].group_heading == text:
+                    end += 1
+                if text:
+                    last = end + 1 if span == 1 else span
+                    _put_heading(ws, page, s, top, c + 1, last, text, upright=True)
+                    captions.append((c + 1, last, text))
+                c = end + 1
+            top += 1
+        for c, col in enumerate(columns, start=1):
+            _put_heading(ws, page, s, top, c, span if span > 1 else c, col.heading, upright=span > 1)
+            lines = col.heading.split("\n")          # Alt+Enter in a Heading breaks it onto a second line
+            if len(lines) > 1:
+                heights[top] = max(heights.get(top, 1), len(lines))
+            longest = max(len(t) for t in lines)
+            values = list(table.iloc[:, c - 1])
+            for r, value in enumerate(values, start=top + 1):
+                cell = ws.cell(r, c, value)
+                cell.font, cell.border = s["font"], s["box"]
+                cell.alignment = s["center"] if col.align == "center" else Alignment(horizontal=col.align,
+                                                                                      vertical="bottom")
+                cell.number_format = _in_thousands(value, col.number_format)
+                if span > 1:
+                    ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=span)
+                longest = max(longest, len(_shown(value, col.number_format)))
+            if span == 1:
+                widths[c - 1] = max(widths[c - 1], longest)
+            _check_format(notes, page, f"the {col.heading} column's", values, col.number_format, "Page Columns")
+    if page.equal_widths:
+        widths = [max(widths)] * len(widths)
     for c, longest in enumerate(widths, start=1):          # same column-width rule as the CP pages
-        ws.column_dimensions[get_column_letter(c)].width = _width(longest)
+        ws.column_dimensions[get_column_letter(c)].width = max(_width(longest), page.min_width)
+    for first, last, text in captions:                     # a caption wider than its columns widens the last one
+        have = sum(ws.column_dimensions[get_column_letter(c)].width for c in range(first, last + 1))
+        if _width(len(text)) > have:
+            ws.column_dimensions[get_column_letter(last)].width += _width(len(text)) - have
+    for row, lines in heights.items():                     # a broken heading needs one line of height per line
+        ws.row_dimensions[row].height = round(cfg.formatting["FontSize"] * 1.275, 2) * lines
+
+
+def _put_heading(ws, page: RatePage, s: Dict[str, object], row: int, first: int, last: int, text: str,
+                 upright: bool) -> None:
+    """A column heading or caption across columns first..last, in the page's HeadingStyle. upright:
+    it is over more than one column, which an Open page does not print in italics."""
+    cell = ws.cell(row, first, text)
+    cell.font, cell.border, cell.alignment = s["heading"], s["box"], s["center"]
+    if page.heading_style != "bold":
+        italic = page.heading_style == "italic" or (page.heading_style == "open" and not upright)
+        cell.font = Font(name=s["font"].name, size=s["font"].size, italic=italic)
+    if page.heading_style == "open":
+        cell.border = Border()
+    if "\n" in text:
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    if last > first:
+        ws.merge_cells(start_row=row, start_column=first, end_row=row, end_column=last)
+
+
+def _in_thousands(value, number_format: str) -> str:
+    """number_format, or for 100,000 and over in a whole-number comma format, one with the commas
+    typed in. Excel groups #,##0 by the PC's regional setting (99,99,999 on an Indian one), and
+    the filed pages group in thousands (9,999,999) whatever PC built them."""
+    if number_format not in ("#,##0", "$#,##0") or not _is_number(value) or not 100_000 <= value < 1_000_000_000:
+        return number_format
+    return number_format[:-len("#,##0")] + ('0","000","000' if value >= 1_000_000 else '0","000')
 
 
 def write_list_page(ws, page: RatePage, lines: List[Tuple[PageRow, object]], cfg: FCPConfig,
                     notes: Optional[List[dict]] = None) -> None:
     """Title, sub-title and the "label | value" lines, as on the filed IRPM page: two boxed
-    columns, both centred, no headings, starting one blank row below the text above.
-    The two columns are the same width (as on the filed page), wide enough for the longest entry."""
+    columns, both centred, starting one blank row below the text above. No headings, unless the
+    page has a LabelHeading and ValueHeading (Stock in the Open), printed in its HeadingStyle.
+    The two columns are the same width (as on the filed page), wide enough for the longest entry.
+    A Plain page is laid out as the filed RULE 8. MINIMUM PREMIUM page instead: no boxes, the lines
+    straight under the text above, each label against the right of its column and its value
+    against the left of the next ("All Policies:  $1,000.00"), each column as wide as its longest."""
     s = _styles(cfg)
     _write_titles(ws, page, s)
-    longest = 0
-    for r, (row, value) in enumerate(lines, start=heading_row(page)):
+    label_width = value_width = 0
+    top = heading_row(page)
+    if page.list_headings:
+        for c, text in enumerate(page.list_headings, start=1):
+            _put_heading(ws, page, s, top, c, c, text, upright=False)
+        tallest = max(len(t.split("\n")) for t in page.list_headings)
+        if tallest > 1:                            # Alt+Enter in a heading: one line of height per line
+            ws.row_dimensions[top].height = round(cfg.formatting["FontSize"] * 1.275, 2) * tallest
+        label_width, value_width = (max(map(len, t.split("\n"))) for t in page.list_headings)
+        top += 1
+    for r, (row, value) in enumerate(lines, start=top):
         label, cell = ws.cell(r, 1, row.label), ws.cell(r, 2, value)
         for c in (label, cell):
             c.font, c.border, c.alignment = s["font"], s["box"], s["center"]
+        if page.plain:
+            label.border = cell.border = Border()
+            label.alignment = Alignment(horizontal="right", vertical="bottom")
+            cell.alignment = s["left"]
         cell.number_format = row.number_format
-        longest = max(longest, len(row.label), len(_shown(value, row.number_format)))
-        _check_format(notes, page, f"{row.label}'s", [value], row.number_format, "Page Rows",
+        label_width = max(label_width, len(row.label))
+        value_width = max(value_width, len(_shown(value, row.number_format)))
+        _check_format(notes, page, f"{_one_line(row.label).rstrip(':')}'s", [value], row.number_format, "Page Rows",
                       source="the Input File" if row.typed else "the ratebook")
-    for c in ("A", "B"):
+    widths = (label_width, value_width) if page.plain else (max(label_width, value_width),) * 2
+    for c, longest in zip(("A", "B"), widths):
         ws.column_dimensions[c].width = _width(longest)
+
+
+def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]], cfg: FCPConfig,
+                      notes: Optional[List[dict]] = None) -> None:
+    """Title, sub-title and the 'Page Blocks' pieces one under another, all from column A, with one
+    blank row between them (none under a text, which introduces what follows), as on the filed
+    Equipment Dealers page. The blocks share the sheet's columns, each as wide as its longest entry."""
+    s = _styles(cfg)
+    _write_titles(ws, page, s)
+    widths: Dict[int, int] = {}
+    heights: Dict[int, int] = {}
+
+    def put(r, c, value, number_format="General", align="center"):
+        cell = ws.cell(r, c, value)
+        cell.font, cell.border = s["font"], s["box"]
+        cell.alignment = s["center"] if align == "center" else Alignment(horizontal=align, vertical="bottom")
+        cell.number_format = _in_thousands(value, number_format)
+        longest = max(len(t) for t in _shown(value, number_format).split("\n"))
+        widths[c] = max(widths.get(c, 0), longest)
+
+    r, previous = heading_row(page), None
+    for block, content in blocks:
+        if block.kind == "page break":
+            # a new printed page, headed like the first: the title, its own sub-title, one blank row
+            ws.row_breaks.append(Break(id=r - 1))
+            ws.cell(r, 1, page.title or None).font = s["title"]
+            ws.cell(r, 1).alignment = s["left"]
+            r += 1
+            for line in block.text.split("\n") if block.text else []:
+                cell = ws.cell(r, 1, line.strip() or None)
+                cell.font, cell.alignment = s["font"], s["left"]
+                r += 1
+            r, previous = r + 1, None
+            continue
+        if previous not in (None, "text") and not block.tight:
+            r += 1
+        previous = block.kind
+        if block.kind == "text":
+            for line in block.text.split("\n"):
+                cell = ws.cell(r, 1, line.rstrip() or None)
+                cell.font, cell.alignment = s["font"], s["left"]
+                if block.bold:
+                    cell.font = Font(name=s["font"].name, size=s["font"].size, bold=True)
+                r += 1
+        elif block.kind == "label":
+            put(r, 1, block.text)
+            r += 1
+        elif block.kind == "value":
+            put(r, 1, block.text)
+            put(r, 2, content, block.row.number_format)
+            _check_format(notes, page, f"{_one_line(block.text)}'s", [content], block.row.number_format, "Page Blocks")
+            r += 1
+        else:
+            for c, col in enumerate(block.columns, start=1):
+                if col.ratebook_column == BLANK_COLUMN:
+                    continue
+                _put_heading(ws, page, s, r, c, c, col.heading, upright=False)
+                lines = col.heading.split("\n")
+                widths[c] = max(widths.get(c, 0), *map(len, lines))
+                if len(lines) > 1:
+                    heights[r] = max(heights.get(r, 1), len(lines))
+            r += 1
+            for values in content:
+                for c, (col, value) in enumerate(zip(block.columns, values), start=1):
+                    if col.ratebook_column != BLANK_COLUMN:
+                        put(r, c, value, col.number_format, col.align)
+                r += 1
+            for c, col in enumerate(block.columns):
+                _check_format(notes, page, f"the {col.heading} column's", [row[c] for row in content],
+                              col.number_format, "Page Columns")
+    if page.equal_widths:
+        widths = dict.fromkeys(widths, max(widths.values()))
+    for c, longest in widths.items():
+        ws.column_dimensions[get_column_letter(c)].width = max(_width(longest), page.min_width)
+    for c, width in enumerate(page.widths, start=1):       # widths typed on the Input File win
+        ws.column_dimensions[get_column_letter(c)].width = width
+    for row, lines in heights.items():
+        ws.row_dimensions[row].height = round(cfg.formatting["FontSize"] * 1.275, 2) * lines
 
 
 def class_heading_rows(page: RatePage) -> Tuple[int, int]:
@@ -532,13 +1103,15 @@ def _styles(cfg: FCPConfig) -> Dict[str, object]:
 
 
 def _write_titles(ws, page: RatePage, s: Dict[str, object]) -> None:
-    """Row 1 the title (bold, underlined), row 3 the sub-title if any; no gridlines."""
+    """Row 1 the title (bold, underlined), row 3 the sub-title if any (row 2 on a Plain or Together page); no gridlines."""
     ws.sheet_view.showGridLines = False
     ws.cell(TITLE_ROW, 1, page.title or None).font = s["title"]
+    if page.label_title:
+        ws.cell(TITLE_ROW, 1).font = Font(name=s["title"].name, size=s["title"].size, bold=True)
     ws.cell(TITLE_ROW, 1).alignment = s["left"]
-    if page.subtitle:
-        ws.cell(SUBTITLE_ROW, 1, page.subtitle).font = s["font"]
-        ws.cell(SUBTITLE_ROW, 1).alignment = s["left"]
+    for r, line in enumerate(subtitle_lines(page), start=subtitle_row(page)):
+        ws.cell(r, 1, line.strip() or None).font = s["font"]
+        ws.cell(r, 1).alignment = s["left"]
 
 
 def _width(chars: int) -> float:
@@ -575,8 +1148,10 @@ def page_setup(ws, page: RatePage, info: RatebookInfo, cfg: FCPConfig) -> None:
               "effective": info.effective.strftime(cfg.date_format)}
 
     # Repeat the title (and a table's headings) on every printed page; a list page has no headings.
-    ws.print_title_rows = "1:" + str(class_heading_rows(page)[1] if page.grid else
-                                     heading_row(page) - 1 if page.is_list else heading_row(page))
+    # Not with typed page breaks: each of those pages has its own title, and repeating the first would double it.
+    if not ws.row_breaks.brk:
+        ws.print_title_rows = "1:" + str(class_heading_rows(page)[1] if page.grid else
+                                         heading_row(page) - 1 if page.is_list else table_heading_row(page))
     # A long title must not be cut off in the PDF: the print area reaches as far right as it does.
     if page.grid:
         ws.print_area = f"A1:{get_column_letter(_class_page_last_column(ws, page))}{ws.max_row}"
@@ -587,7 +1162,9 @@ def page_setup(ws, page: RatePage, info: RatebookInfo, cfg: FCPConfig) -> None:
     ws.page_setup.fitToPage = True
     ws.page_setup.fitToWidth = 1                           # all columns on the page width ...
     ws.page_setup.fitToHeight = 1 if page.grid else 0      # ... and as many pages tall as needed (class page: one)
-    ws.page_setup.firstPageNumber = 1                      # page numbers restart on every sheet
+    if ws.row_breaks.brk:                                  # Excel ignores typed page breaks on a fitted sheet
+        ws.sheet_properties.pageSetUpPr.fitToPage = False
+    ws.page_setup.firstPageNumber = page.first_page        # page numbers restart on every sheet (from 1 unless FirstPage)
     ws.page_setup.useFirstPageNumber = True
     ws.print_options.horizontalCentered = bool(page.grid)  # flush left, like the other LOBs (class page: centred)
     ws.print_options.verticalCentered = False

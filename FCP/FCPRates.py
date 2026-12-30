@@ -73,7 +73,7 @@ from openpyxl.utils import get_column_letter
 from config.constants import (DATE_FMT, DETAIL_DATE_COL, DETAIL_DATE_ROW, DETAIL_SHEET,
                               DETAIL_STATE_COL, DETAIL_STATE_ROW, STATE_ABBREVIATIONS)
 from CP.CPRates import _text_px, _widen_print_area_for_titles      # same text measuring / print-area rule as CP
-from .fcp_config import (ROW_ORDER_NUMBERS, TEXT_COLUMN, BLANK_COLUMN, PageBlock, ClassGrid, FCPConfig, PageColumn, PageRow, RateColumn,
+from .fcp_config import (ROW_ORDER_NUMBERS, TEXT_COLUMN, BLANK_COLUMN, EVERY_ROW, PageBlock, ClassGrid, FCPConfig, PageColumn, PageRow, RateColumn,
                          RatePage, value_key, whole_number)
 
 logger = logging.getLogger(__name__)
@@ -277,7 +277,17 @@ def _as_number(v, number_format: str):
 def read_tables(ratebook: pd.ExcelFile, page: RatePage,
                 notes: Optional[List[dict]] = None) -> List[Tuple[Tuple[PageColumn, ...], pd.DataFrame]]:
     """The page's tables (see RatePage.tables): (columns, their values headed with the rate-page headings)."""
-    tables = [(cols, _read_table(ratebook, page, sheet, cols, notes)) for sheet, cols in page.tables]
+    tables = []
+    for sheet, cols in page.tables:
+        by_row = tuple(c for c in cols if c.match_column != EVERY_ROW)
+        table = _read_table(ratebook, page, sheet, by_row, notes)
+        for k, col in enumerate(cols):               # one value from its own sheet, beside every row
+            if col.match_column == EVERY_ROW:
+                row = PageRow(label=col.heading, ratebook_sheet=col.sheet, ratebook_column=col.ratebook_column,
+                              value=None, number_format=col.number_format)
+                table.insert(k, col.heading, [_read_one_value(ratebook, page, row, {}, notes, "Page Columns")]
+                             * len(table), allow_duplicates=True)
+        tables.append((cols, table))
     for (sheet, _), (cols, table) in zip(page.tables[1:], tables[1:]):
         if len(cols) == 1 and len(table) > 1:      # a lone box such as the LCM is expected to hold one value
             note(notes, "warning", f"{page.tab}: the '{sheet}' sheet has {len(table)} values for "
@@ -318,6 +328,7 @@ def _read_table(ratebook: pd.ExcelFile, page: RatePage, sheet: str, columns: Tup
     rows = _show_only(rows, page, columns, sheet, where, notes)
     _fill_blanks(rows, page, columns, notes)
     _order_rows(rows, page, columns, sheet, notes)
+    rows = _and_higher(rows, page, columns, sheet, notes)
     _print_as(rows, page, columns, sheet, notes)          # last: the rules above see the ratebook's values
     return pd.DataFrame(rows, columns=[c.heading for c in columns], dtype=object)
 
@@ -407,7 +418,9 @@ def _join_ranges(cells, page: RatePage, columns, sheet: str, notes: Optional[Lis
                     not low and high is None):
                 raise ValueError(f"The '{sheet}' sheet (for the {page.tab} page) has a range that cannot be read: "
                                  f"{col.ratebook_column} {row[c]!r}, {col.range_to} {row[top_at]!r}.")
-            if not low:                                   # from 0, or from nothing
+            if col.range_dash and low is not None and high is not None:
+                text = f"{shown(low)}-{shown(high)}"
+            elif not low:                                 # from 0, or from nothing
                 text = f"{shown(high)} and less"
             elif high is None:
                 text = f"{shown(low)} and greater"
@@ -535,6 +548,36 @@ def _order_rows(rows, page: RatePage, columns, sheet: str, notes: Optional[List[
                                    f"but the ratebook's '{sheet}' sheet has no such row.")
 
 
+def _and_higher(rows, page: RatePage, columns, sheet: str, notes: Optional[List[dict]]) -> list:
+    """A column with AndHigher (the deductible): the last rows that have the same values in every other
+    column become one row, "10000 and higher", from the first of them. Which row that is comes from the
+    ratebook, so a rate that changes higher up gets its own row. The column must rise down the table."""
+    for c, col in enumerate(columns):
+        if not col.and_higher or len(columns) < 2 or not rows:
+            continue
+        numbers = [_number_in(r[c]) for r in rows]
+        if any(n is None for n in numbers) or any(a >= b for a, b in zip(numbers, numbers[1:])):
+            raise ValueError(f"The '{sheet}' sheet (for the {page.tab} page) does not list {col.ratebook_column} as "
+                             f"numbers from smallest to largest, so its last rows cannot be printed as "
+                             f"\"{col.and_higher}\". Check the ratebook, or give that column a RowOrder of  numbers  "
+                             "on the FCP Input File's 'Page Columns' tab.")
+        rest = [tuple(v for k, v in enumerate(r) if k != c) for r in rows]
+        start = len(rows) - 1
+        while start and rest[start - 1] == rest[-1]:
+            start -= 1
+        if start == len(rows) - 1:
+            note(notes, "warning", f"{page.tab}: the last {col.ratebook_column} ({_typed(rows[-1][c])}) has its own "
+                                   f"values, so it is not printed as \"{col.and_higher}\". Check the ratebook.")
+            continue
+        merged = [_typed(r[c]) for r in rows[start + 1:]]
+        rows = rows[:start + 1]
+        first = _typed(rows[start][c])
+        rows[start] = [f"{first} {col.and_higher}" if k == c else v for k, v in enumerate(rows[start])]
+        note(notes, "info", f"{page.tab}: {col.ratebook_column} {_some(merged)} have the same values as {first}, so "
+                            f"they are printed as one row, \"{first} {col.and_higher}\".")
+    return rows
+
+
 def _print_as(rows, page: RatePage, columns, sheet: str, notes: Optional[List[dict]]) -> None:
     """A column with a PrintAs prints what is typed beside its ratebook value instead of the value
     (the aggregate limit that goes with each occurrence limit, which the ratebook does not have). A
@@ -592,11 +635,16 @@ def read_list(ratebook: pd.ExcelFile, page: RatePage,
     notes on every run, so a value that is not in the ratebook is never updated by accident."""
     sheets: Dict[str, pd.DataFrame] = {}            # a sheet two lines share is read once
     lines = []
+    typed = sum(row.typed for row in page.rows)
+    if page.wording and typed:                      # a page of typed wording says so once, not line by line
+        note(notes, "info", f"{page.tab}: {typed} line(s) are typed on the Input File's 'Page Rows' tab (not read "
+                            "from the ratebook). Check they are still right.")
     for row in page.rows:
         if row.typed:
             value = _as_number(_clean(row.value), row.number_format)
-            note(notes, "info", f"{page.tab}: {row.label} is {_shown(value, row.number_format)}, typed on the "
-                                "Input File's 'Page Rows' tab (not read from the ratebook). Check it is still right.")
+            if not page.wording:
+                note(notes, "info", f"{page.tab}: {row.label} is {_shown(value, row.number_format)}, typed on the "
+                                    "Input File's 'Page Rows' tab (not read from the ratebook). Check it is still right.")
         else:
             value = _read_one_value(ratebook, page, row, sheets, notes)
         lines.append((row, value))
@@ -952,6 +1000,8 @@ def write_list_page(ws, page: RatePage, lines: List[Tuple[PageRow, object]], cfg
     if page.list_headings:
         for c, text in enumerate(page.list_headings, start=1):
             _put_heading(ws, page, s, top, c, c, text, upright=False)
+            if page.wording:
+                ws.cell(top, c).alignment = Alignment(horizontal="left", vertical="bottom", wrap_text=True)
         tallest = max(len(t.split("\n")) for t in page.list_headings)
         if tallest > 1:                            # Alt+Enter in a heading: one line of height per line
             ws.row_dimensions[top].height = round(cfg.formatting["FontSize"] * 1.275, 2) * tallest
@@ -965,6 +1015,11 @@ def write_list_page(ws, page: RatePage, lines: List[Tuple[PageRow, object]], cfg
             label.border = cell.border = Border()
             label.alignment = Alignment(horizontal="right", vertical="bottom")
             cell.alignment = s["left"]
+        if page.wording:                  # Alt+Enter in a Label: a second line, and the row is made taller
+            label.alignment = Alignment(horizontal="left", vertical="bottom", wrap_text=True)
+            tall = len(row.label.split("\n"))
+            if tall > 1:
+                ws.row_dimensions[r].height = round(cfg.formatting["FontSize"] * 1.3 * tall + 2, 2)
         cell.number_format = row.number_format
         label_width = max(label_width, len(row.label))
         value_width = max(value_width, len(_shown(value, row.number_format)))
@@ -973,6 +1028,8 @@ def write_list_page(ws, page: RatePage, lines: List[Tuple[PageRow, object]], cfg
     widths = (label_width, value_width) if page.plain else (max(label_width, value_width),) * 2
     for c, longest in zip(("A", "B"), widths):
         ws.column_dimensions[c].width = _width(longest)
+    for c, width in zip(("A", "B"), page.widths):          # Wording: the widths typed on the Input File
+        ws.column_dimensions[c].width = width
 
 
 def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]], cfg: FCPConfig,
@@ -1034,6 +1091,10 @@ def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]]
                 widths[c] = max(widths.get(c, 0), *map(len, lines))
                 if len(lines) > 1:
                     heights[r] = max(heights.get(r, 1), len(lines))
+            if page.heading_style == "regular" and r in heights:
+                # beside a two-line heading the one-line ones sit mid-height, as on the Tiering pages
+                for cell in ws[r][:len(block.columns)]:
+                    cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             r += 1
             for values in content:
                 for c, (col, value) in enumerate(zip(block.columns, values), start=1):

@@ -930,15 +930,14 @@ def write_page(ws, page: RatePage, tables: List[Tuple[Tuple[PageColumn, ...], pd
         for c, col in enumerate(columns, start=1):
             _put_heading(ws, page, s, top, c, span if span > 1 else c, col.heading, upright=span > 1)
             lines = col.heading.split("\n")          # Alt+Enter in a Heading breaks it onto a second line
-            if len(lines) > 1:
-                heights[top] = max(heights.get(top, 1), len(lines))
+            heights[top] = max(heights.get(top, 1), len(lines))
             longest = max(len(t) for t in lines)
             values = list(table.iloc[:, c - 1])
             for r, value in enumerate(values, start=top + 1):
                 cell = ws.cell(r, c, value)
                 cell.font, cell.border = s["font"], s["box"]
                 cell.alignment = s["center"] if col.align == "center" else Alignment(horizontal=col.align,
-                                                                                      vertical="bottom")
+                                                                                      vertical="center")
                 cell.number_format = _in_thousands(value, col.number_format)
                 if span > 1:
                     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=span)
@@ -954,8 +953,13 @@ def write_page(ws, page: RatePage, tables: List[Tuple[Tuple[PageColumn, ...], pd
         have = sum(ws.column_dimensions[get_column_letter(c)].width for c in range(first, last + 1))
         if _width(len(text)) > have:
             ws.column_dimensions[get_column_letter(last)].width += _width(len(text)) - have
-    for row, lines in heights.items():                     # a broken heading needs one line of height per line
-        ws.row_dimensions[row].height = round(cfg.formatting["FontSize"] * 1.275, 2) * lines
+    for row, lines in heights.items():                     # heading rows: padded, one line of height per line
+        ws.row_dimensions[row].height = _heading_height(cfg, lines)
+
+
+def _heading_height(cfg: FCPConfig, lines: int) -> float:
+    """Row height for a heading of this many lines, with room between the bold text and its border."""
+    return round(cfg.formatting["FontSize"] * 1.3 * lines + 4, 2)
 
 
 def _put_heading(ws, page: RatePage, s: Dict[str, object], row: int, first: int, last: int, text: str,
@@ -1000,23 +1004,22 @@ def write_list_page(ws, page: RatePage, lines: List[Tuple[PageRow, object]], cfg
     if page.list_headings:
         for c, text in enumerate(page.list_headings, start=1):
             _put_heading(ws, page, s, top, c, c, text, upright=False)
-            if page.wording:
-                ws.cell(top, c).alignment = Alignment(horizontal="left", vertical="bottom", wrap_text=True)
         tallest = max(len(t.split("\n")) for t in page.list_headings)
-        if tallest > 1:                            # Alt+Enter in a heading: one line of height per line
-            ws.row_dimensions[top].height = round(cfg.formatting["FontSize"] * 1.275, 2) * tallest
+        ws.row_dimensions[top].height = _heading_height(cfg, tallest)
         label_width, value_width = (max(map(len, t.split("\n"))) for t in page.list_headings)
         top += 1
     for r, (row, value) in enumerate(lines, start=top):
         label, cell = ws.cell(r, 1, row.label), ws.cell(r, 2, value)
         for c in (label, cell):
             c.font, c.border, c.alignment = s["font"], s["box"], s["center"]
+        if not (page.plain or page.list_headings):      # no column headings: the label heads its value
+            label.font = s["heading"]
         if page.plain:
             label.border = cell.border = Border()
             label.alignment = Alignment(horizontal="right", vertical="bottom")
             cell.alignment = s["left"]
         if page.wording:                  # Alt+Enter in a Label: a second line, and the row is made taller
-            label.alignment = Alignment(horizontal="left", vertical="bottom", wrap_text=True)
+            label.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
             tall = len(row.label.split("\n"))
             if tall > 1:
                 ws.row_dimensions[r].height = round(cfg.formatting["FontSize"] * 1.3 * tall + 2, 2)
@@ -1042,10 +1045,10 @@ def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]]
     widths: Dict[int, int] = {}
     heights: Dict[int, int] = {}
 
-    def put(r, c, value, number_format="General", align="center"):
+    def put(r, c, value, number_format="General", align="center", heading=False):
         cell = ws.cell(r, c, value)
-        cell.font, cell.border = s["font"], s["box"]
-        cell.alignment = s["center"] if align == "center" else Alignment(horizontal=align, vertical="bottom")
+        cell.font, cell.border = s["heading" if heading else "font"], s["box"]
+        cell.alignment = s["center"] if align == "center" else Alignment(horizontal=align, vertical="center")
         cell.number_format = _in_thousands(value, number_format)
         longest = max(len(t) for t in _shown(value, number_format).split("\n"))
         widths[c] = max(widths.get(c, 0), longest)
@@ -1075,10 +1078,10 @@ def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]]
                     cell.font = Font(name=s["font"].name, size=s["font"].size, bold=True)
                 r += 1
         elif block.kind == "label":
-            put(r, 1, block.text)
+            put(r, 1, block.text, heading=True)
             r += 1
         elif block.kind == "value":
-            put(r, 1, block.text)
+            put(r, 1, block.text, heading=True)
             put(r, 2, content, block.row.number_format)
             _check_format(notes, page, f"{_one_line(block.text)}'s", [content], block.row.number_format, "Page Blocks")
             r += 1
@@ -1089,9 +1092,8 @@ def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]]
                 _put_heading(ws, page, s, r, c, c, col.heading, upright=False)
                 lines = col.heading.split("\n")
                 widths[c] = max(widths.get(c, 0), *map(len, lines))
-                if len(lines) > 1:
-                    heights[r] = max(heights.get(r, 1), len(lines))
-            if page.heading_style == "regular" and r in heights:
+                heights[r] = max(heights.get(r, 1), len(lines))
+            if page.heading_style == "regular" and heights.get(r, 1) > 1:
                 # beside a two-line heading the one-line ones sit mid-height, as on the Tiering pages
                 for cell in ws[r][:len(block.columns)]:
                     cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -1111,7 +1113,7 @@ def write_blocks_page(ws, page: RatePage, blocks: List[Tuple[PageBlock, object]]
     for c, width in enumerate(page.widths, start=1):       # widths typed on the Input File win
         ws.column_dimensions[get_column_letter(c)].width = width
     for row, lines in heights.items():
-        ws.row_dimensions[row].height = round(cfg.formatting["FontSize"] * 1.275, 2) * lines
+        ws.row_dimensions[row].height = _heading_height(cfg, lines)
 
 
 def class_heading_rows(page: RatePage) -> Tuple[int, int]:
@@ -1128,8 +1130,7 @@ def write_class_page(ws, page: RatePage, rates: Dict[Tuple[str, str, RateColumn]
     grid, s = page.grid, _styles(cfg)
     size = cfg.formatting["FontSize"]
     line = round(size * 1.275, 2)                       # height of one text line (12.75 for 10 point)
-    top_center = Alignment(horizontal="center", vertical="top", wrap_text=True)
-    low_center = Alignment(horizontal="center", vertical="bottom", wrap_text=True)
+    middle = Alignment(horizontal="center", vertical="center", wrap_text=True)
     last_col = 3 + len(grid.rate_columns)
 
     def put(r, c, value, font, alignment, to_row=None, to_col=None, number_format=None):
@@ -1154,10 +1155,10 @@ def write_class_page(ws, page: RatePage, rates: Dict[Tuple[str, str, RateColumn]
     # Column headings
     first, last = class_heading_rows(page)
     for c, heading in enumerate((grid.description_heading, grid.class_heading, grid.coverage_heading), start=1):
-        put(first, c, heading, s["font"], low_center, to_row=last)
-    put(first, 4, grid.construction_heading, s["font"], s["center"], to_col=last_col)
+        put(first, c, heading, s["heading"], middle, to_row=last)
+    put(first, 4, grid.construction_heading, s["heading"], middle, to_col=last_col)
     for c, col in enumerate(grid.rate_columns, start=4):
-        put(first + 1, c, col.heading, s["font"], low_center, to_row=last)
+        put(first + 1, c, col.heading, s["heading"], middle, to_row=last)
 
     # One block per class, a heading whenever the group changes
     r, group, n = last + 1, "", len(grid.coverages)
@@ -1165,15 +1166,15 @@ def write_class_page(ws, page: RatePage, rates: Dict[Tuple[str, str, RateColumn]
     side = s["box"].left
     for cls in grid.classes:
         if cls.group != group:
-            put(r, 1, cls.group, Font(name=s["font"].name, size=size, bold=True), s["left"], to_col=last_col)
+            put(r, 1, cls.group, s["heading"], middle, to_col=last_col)
             r, group = r + 1, cls.group
-        put(r, 1, cls.description, s["font"], top_center, to_row=r + n - 1)
-        put(r, 2, _as_number(cls.code, "General"), s["font"], top_center, to_row=r + n - 1)
+        put(r, 1, cls.description, s["font"], middle, to_row=r + n - 1)
+        put(r, 2, _as_number(cls.code, "General"), s["font"], middle, to_row=r + n - 1)
         for k, cov in enumerate(grid.coverages):
             values = [cov.label] + [rates.get((cls.code, cov.code, col), grid.missing_text) for col in grid.rate_columns]
             for c, value in enumerate(values, start=3):
                 cell = ws.cell(r + k, c, value)
-                cell.font, cell.alignment = s["font"], s["left"] if c == 3 else s["center"]
+                cell.font, cell.alignment = s["font"], s["center"]
                 cell.border = Border(left=side, right=side, top=side if k == 0 else None,      # no line between
                                      bottom=side if k == n - 1 else None)                      # the coverages
                 if c > 3:
@@ -1184,18 +1185,19 @@ def write_class_page(ws, page: RatePage, rates: Dict[Tuple[str, str, RateColumn]
         r += n
 
     for row in range(1, r):
-        ws.row_dimensions[row].height = heights.get(row, line)
+        ws.row_dimensions[row].height = heights.get(row, line + 2 if first <= row <= last else line)
     _check_format(notes, page, "the rates'", list(dict.fromkeys(rates.values())), grid.number_format, "Class Page Layout")
 
     # Widths: the widest line of text in each column; the construction columns are all alike
-    def width(texts) -> float:
-        px = max(_text_px(t, False, size) for text in texts for t in str(text).split("\n"))
+    def width(texts, headings=()) -> float:
+        px = max(_text_px(t, bold, size) for bold, some in ((False, texts), (True, headings))
+                 for text in some for t in str(text).split("\n"))
         return round((px * 1.06 + 8) / 7, 2)            # 7 pixels to a unit of column width
     shown = [_shown(v, grid.number_format) for v in rates.values()] + [grid.missing_text]
-    widths = [width([grid.description_heading] + [c.description for c in grid.classes]),
-              width([grid.class_heading] + [c.code for c in grid.classes]),
-              width([grid.coverage_heading] + [c.label for c in grid.coverages])]
-    widths += [width([c.heading for c in grid.rate_columns] + shown)] * len(grid.rate_columns)
+    widths = [width([c.description for c in grid.classes], [grid.description_heading]),
+              width([c.code for c in grid.classes], [grid.class_heading]),
+              width([c.label for c in grid.coverages], [grid.coverage_heading])]
+    widths += [width(shown, [c.heading for c in grid.rate_columns])] * len(grid.rate_columns)
     for c, w in enumerate(widths, start=1):
         ws.column_dimensions[get_column_letter(c)].width = w
 
@@ -1235,7 +1237,7 @@ def _styles(cfg: FCPConfig) -> Dict[str, object]:
             "title": Font(name=f["FontName"], size=f["FontSize"], bold=True, underline="single"),
             "box": Border(left=side, right=side, top=side, bottom=side),
             "left": Alignment(horizontal="left", vertical="bottom"),
-            "center": Alignment(horizontal="center", vertical="bottom")}
+            "center": Alignment(horizontal="center", vertical="center")}
 
 
 def _write_titles(ws, page: RatePage, s: Dict[str, object]) -> None:
